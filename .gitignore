@@ -1,5 +1,9 @@
+cat > .gitignore << 'EOF'
 .venv/
 __pycache__/
 *.pyc
 .env
-data/bot.db
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+EOF
