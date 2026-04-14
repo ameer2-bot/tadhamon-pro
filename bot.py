@@ -1,59 +1,250 @@
-import asyncio
-import logging
-import os
-import sys
+from __future__ import annotations
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
+import asyncio
+import contextlib
+import importlib
+import logging
+from typing import Optional
 
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 
 from app.config import settings
+from app.handlers.invest import process_daily_invest_profits
+from app.handlers.loans import process_due_loans, process_due_reminders
 from app.services.db import init_db
-from app.handlers.start import router as start_router
-from app.handlers.wallet import router as wallet_router
-from app.handlers.daily_gift import router as daily_gift_router
-from app.handlers.referral import router as referral_router
-from app.handlers.invest import router as invest_router
-from app.handlers.withdraw import router as withdraw_router
-from app.handlers.support import router as support_router
-from app.handlers.about import router as about_router
-from app.handlers.common import router as common_router
 
 
-async def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+# =========================================================
+# إعداد اللوق
+# =========================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+
+logger = logging.getLogger("tadhamon")
+
+
+# =========================================================
+# الراوترات
+# مهم:
+# - admin قبل start لأن start يستورد منه دوال
+# - common لازم يبقى آخر واحد دائمًا
+# =========================================================
+ROUTER_MODULES = [
+    "app.handlers.open_redirect",
+
+    "app.handlers.admin",
+    "app.handlers.start",
+
+    "app.handlers.profile",
+    "app.handlers.referral",
+    "app.handlers.daily_gift",
+
+    "app.handlers.wallet",
+    "app.handlers.invest",
+    "app.handlers.loans",
+    "app.handlers.withdraw",
+    "app.handlers.transfer",
+
+    "app.handlers.games",
+    "app.handlers.shop",
+    "app.handlers.points_market",
+
+    "app.handlers.kyc",
+
+    "app.handlers.support",
+    "app.handlers.about",
+    "app.handlers.info_support",
+
+    # common لازم يبقى آخر واحد
+    "app.handlers.common",
+]
+
+
+# =========================================================
+# إنشاء البوت والديباجر
+# =========================================================
+def create_bot() -> Bot:
+    return Bot(
+        token=settings.BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
 
+
+def create_dispatcher() -> Dispatcher:
+    return Dispatcher()
+
+
+bot: Bot = create_bot()
+dp: Dispatcher = create_dispatcher()
+
+_ROUTERS_LOADED = False
+_AUTO_PILOT_TASK: Optional[asyncio.Task] = None
+
+
+# =========================================================
+# تحميل الراوترات
+# =========================================================
+async def load_routers(dispatcher: Dispatcher) -> tuple[int, int]:
+    global _ROUTERS_LOADED
+
+    if _ROUTERS_LOADED:
+        logger.info("Routers already loaded, skipping duplicate load")
+        return 0, 0
+
+    loaded_count = 0
+    failed_count = 0
+
+    for mod_name in ROUTER_MODULES:
+        try:
+            module = importlib.import_module(mod_name)
+            router = getattr(module, "router", None)
+
+            if router is None:
+                logger.warning("No router found in: %s", mod_name)
+                continue
+
+            dispatcher.include_router(router)
+            loaded_count += 1
+            logger.info("Router loaded: %s", mod_name)
+
+        except Exception as exc:
+            failed_count += 1
+            logger.exception("Failed loading router %s: %s", mod_name, exc)
+
+    _ROUTERS_LOADED = True
+    logger.info("Routers loaded successfully: %s | failed: %s", loaded_count, failed_count)
+    return loaded_count, failed_count
+
+
+# =========================================================
+# المهام التلقائية
+# =========================================================
+async def run_auto_pilot(bot_instance: Bot) -> None:
+    logger.info("Auto-Pilot started")
+
+    while True:
+        try:
+            await process_due_loans(bot_instance)
+            await process_due_reminders(bot_instance)
+            await process_daily_invest_profits(bot_instance)
+
+        except asyncio.CancelledError:
+            logger.info("Auto-Pilot stop requested")
+            raise
+
+        except Exception as exc:
+            logger.exception("Auto-Pilot error: %s", exc)
+
+        await asyncio.sleep(60)
+
+
+# =========================================================
+# بدء التشغيل
+# =========================================================
+async def startup(
+    bot_instance: Bot,
+    dispatcher: Dispatcher,
+    *,
+    clear_webhook: bool = True,
+) -> Optional[asyncio.Task]:
+    global _AUTO_PILOT_TASK
+
+    logger.info("Starting Tadhamon Bot...")
+
     await init_db()
+    logger.info("Database initialized")
 
-    bot = Bot(token=settings.bot_token)
-    dp = Dispatcher()
+    loaded_count, failed_count = await load_routers(dispatcher)
 
-    dp.include_router(start_router)
-    dp.include_router(wallet_router)
-    dp.include_router(daily_gift_router)
-    dp.include_router(referral_router)
-    dp.include_router(invest_router)
-    dp.include_router(withdraw_router)
-    dp.include_router(support_router)
-    dp.include_router(about_router)
-    dp.include_router(common_router)
+    if loaded_count == 0:
+        logger.error("No routers were loaded successfully. Bot cannot continue.")
+        raise RuntimeError("No routers were loaded successfully")
+
+    if failed_count > 0:
+        logger.warning("Some routers failed to load, but bot will continue")
+
+    if clear_webhook:
+        await bot_instance.delete_webhook(drop_pending_updates=False)
+        logger.info("Old webhook cleared")
+
+    me = await bot_instance.get_me()
+    logger.info("Connected as @%s", me.username)
+    logger.info("Bot ID: %s", me.id)
+
+    if _AUTO_PILOT_TASK and not _AUTO_PILOT_TASK.done():
+        logger.info("Auto-Pilot already running")
+        return _AUTO_PILOT_TASK
+
+    _AUTO_PILOT_TASK = asyncio.create_task(
+        run_auto_pilot(bot_instance),
+        name="tadhamon_auto_pilot",
+    )
+
+    logger.info("Startup completed")
+    return _AUTO_PILOT_TASK
+
+
+# =========================================================
+# إيقاف التشغيل
+# =========================================================
+async def shutdown(bot_instance: Bot, scheduler_task: Optional[asyncio.Task]) -> None:
+    global _AUTO_PILOT_TASK
+
+    task = scheduler_task or _AUTO_PILOT_TASK
+
+    if task and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        logger.info("Auto-Pilot stopped")
+
+    _AUTO_PILOT_TASK = None
+
+    with contextlib.suppress(Exception):
+        await bot_instance.session.close()
+
+    logger.info("Bot session closed")
+
+
+# =========================================================
+# تشغيل polling
+# =========================================================
+async def run_polling() -> None:
+    scheduler_task: Optional[asyncio.Task] = None
 
     try:
-        me = await bot.get_me()
-        logging.info(f"Connected as @{me.username}")
-        logging.info("Bot is running...")
-        await dp.start_polling(bot)
-    except TelegramNetworkError as e:
-        print("فشل الاتصال بسيرفرات تيليجرام.")
-        print("تأكد من الإنترنت أو جرّب VPN.")
-        print(f"تفاصيل الخطأ: {e}")
+        scheduler_task = await startup(bot, dp, clear_webhook=True)
+
+        used_updates = dp.resolve_used_update_types()
+        logger.info("Bot is running...")
+        logger.info("Allowed updates: %s", used_updates)
+
+        await dp.start_polling(
+            bot,
+            allowed_updates=used_updates,
+        )
+
+    except Exception as exc:
+        logger.exception("Bot crashed: %s", exc)
+        raise
+
+    finally:
+        await shutdown(bot, scheduler_task)
+
+
+# =========================================================
+# التشغيل الرئيسي
+# =========================================================
+async def main() -> None:
+    await run_polling()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Bot stopped manually")
