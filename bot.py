@@ -32,8 +32,10 @@ logger = logging.getLogger("tadhamon")
 # مهم:
 # - admin قبل start لأن start يستورد منه دوال
 # - common لازم يبقى آخر واحد دائمًا
+# - buy_points بدل points_market
 # =========================================================
 ROUTER_MODULES = [
+    "app.handlers.transfer_force",
     "app.handlers.open_redirect",
 
     "app.handlers.admin",
@@ -51,7 +53,7 @@ ROUTER_MODULES = [
 
     "app.handlers.games",
     "app.handlers.shop",
-    "app.handlers.points_market",
+    "app.handlers.buy_points",
 
     "app.handlers.kyc",
 
@@ -116,7 +118,11 @@ async def load_routers(dispatcher: Dispatcher) -> tuple[int, int]:
             logger.exception("Failed loading router %s: %s", mod_name, exc)
 
     _ROUTERS_LOADED = True
-    logger.info("Routers loaded successfully: %s | failed: %s", loaded_count, failed_count)
+    logger.info(
+        "Routers loaded successfully: %s | failed: %s",
+        loaded_count,
+        failed_count,
+    )
     return loaded_count, failed_count
 
 

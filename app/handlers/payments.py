@@ -37,6 +37,8 @@ class PaymentStates(StatesGroup):
 # =========================
 def _to_int(value, default: int = 0) -> int:
     try:
+        if isinstance(value, str):
+            value = value.replace(",", "").replace(" ", "")
         return int(value or 0)
     except Exception:
         return default
@@ -84,6 +86,10 @@ def _method_label(text: str) -> str:
     return value or "غير محدد"
 
 
+def _is_valid_method(method: str) -> bool:
+    return method in {"زين كاش", "ماستر كارد"}
+
+
 # =========================
 # دخول القسم
 # =========================
@@ -124,6 +130,9 @@ async def choose_method(message: Message, state: FSMContext):
         return
 
     method = _method_label(message.text)
+    if not _is_valid_method(method):
+        await message.answer("❌ وسيلة الدفع غير صالحة.")
+        return
 
     await state.clear()
     await state.set_state(PaymentStates.waiting_amount)
@@ -157,9 +166,11 @@ async def cancel_payment_process(callback: CallbackQuery, state: FSMContext):
         pass
 
     try:
-        await callback.message.edit_text("❌ تم إلغاء عملية شراء النقاط.")
+        if callback.message:
+            await callback.message.edit_text("❌ تم إلغاء عملية شراء النقاط.")
     except Exception:
-        await callback.message.answer("❌ تم إلغاء عملية شراء النقاط.")
+        if callback.message:
+            await callback.message.answer("❌ تم إلغاء عملية شراء النقاط.")
 
 
 @router.callback_query(F.data == "payment:done")
@@ -175,12 +186,15 @@ async def process_amount(message: Message, state: FSMContext):
     if not message.from_user:
         return
 
-    text = (message.text or "").strip().replace(",", "").replace(" ", "")
+    text = (message.text or "").strip()
 
     try:
-        amount = int(text)
+        amount = int(text.replace(",", "").replace(" ", ""))
     except Exception:
-        await message.answer("❌ أرسل رقم صحيح فقط، مثال: <code>5000</code>", parse_mode="HTML")
+        await message.answer(
+            "❌ أرسل رقم صحيح فقط، مثال: <code>5000</code>",
+            parse_mode="HTML",
+        )
         return
 
     if amount < 1000:
@@ -197,14 +211,36 @@ async def process_amount(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    method = str(data.get("method") or "غير محدد")
+    method = str(data.get("method") or "").strip()
 
-    order_id = await create_payment_order(
-        user_id=message.from_user.id,
-        method=method,
-        amount_money=amount,
-        points=points,
-    )
+    if not _is_valid_method(method):
+        await state.clear()
+        await message.answer("❌ حدث خلل في اختيار وسيلة الدفع. ابدأ من جديد.")
+        return
+
+    try:
+        # يدعم أكثر من تسمية محتملة داخل db.py
+        try:
+            order_id = await create_payment_order(
+                user_id=message.from_user.id,
+                method=method,
+                amount_iqd=amount,
+                points=points,
+            )
+        except TypeError:
+            order_id = await create_payment_order(
+                user_id=message.from_user.id,
+                method=method,
+                amount_money=amount,
+                points=points,
+            )
+    except Exception:
+        order_id = None
+
+    if not order_id:
+        await state.clear()
+        await message.answer("❌ تعذر إنشاء طلب الشحن حالياً، حاول مرة أخرى.")
+        return
 
     await state.set_state(PaymentStates.waiting_proof)
     await state.update_data(
@@ -237,7 +273,6 @@ async def process_amount(message: Message, state: FSMContext):
             f"🎯 النقاط: <b>{_fmt(points)}</b> نقطة\n\n"
             "بانتظار إثبات الدفع من المستخدم.",
             parse_mode="HTML",
-            reply_markup=_admin_kb(order_id),
         )
     except Exception:
         pass
@@ -255,7 +290,7 @@ async def upload_proof(message: Message, state: FSMContext):
     order_id = _to_int(data.get("order_id"))
     amount = _to_int(data.get("amount"))
     points = _to_int(data.get("points"))
-    method = str(data.get("method") or "غير محدد")
+    method = str(data.get("method") or "غير محدد").strip()
 
     if not order_id:
         await state.clear()
@@ -264,11 +299,25 @@ async def upload_proof(message: Message, state: FSMContext):
 
     file_id = message.photo[-1].file_id
 
-    if await is_duplicate_payment_proof(file_id):
+    try:
+        duplicate = await is_duplicate_payment_proof(file_id)
+    except Exception:
+        duplicate = False
+
+    if duplicate:
         await message.answer("⚠️ هذا الإثبات مستخدم سابقاً، أرسل إثباتاً آخر.")
         return
 
-    await set_payment_proof_file(order_id, file_id)
+    try:
+        ok = await set_payment_proof_file(order_id, file_id)
+    except Exception:
+        ok = False
+
+    if ok is False:
+        await state.clear()
+        await message.answer("❌ تعذر حفظ إثبات الدفع. أعد المحاولة من جديد.")
+        return
+
     await state.clear()
 
     await message.answer(
@@ -289,7 +338,8 @@ async def upload_proof(message: Message, state: FSMContext):
                 f"👤 المستخدم: <code>{message.from_user.id}</code>\n"
                 f"💳 الطريقة: <b>{method}</b>\n"
                 f"💵 المبلغ: <b>{_fmt(amount)}</b> د.ع\n"
-                f"🎯 النقاط: <b>{_fmt(points)}</b> نقطة"
+                f"🎯 النقاط: <b>{_fmt(points)}</b> نقطة\n\n"
+                "يمكنك الآن مراجعة الطلب واتخاذ القرار."
             ),
             parse_mode="HTML",
             reply_markup=_admin_kb(order_id),

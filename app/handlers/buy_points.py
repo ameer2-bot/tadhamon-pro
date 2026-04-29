@@ -3,13 +3,15 @@ from __future__ import annotations
 from html import escape
 
 from aiogram import F, Router
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 
 from app.keyboards import main_menu, payments_menu
 from app.services.db import (
     create_payment_order,
+    fetch_all,
     get_payment_order,
     get_setting,
     get_user,
@@ -24,12 +26,12 @@ ADMIN_ID = 6801424999
 POINTS_PER_USD_DEFAULT = 5000
 IQD_PER_USD_DEFAULT = 1320
 
-MARKET_TEXTS = {
-    "📊 سوق النقاط",
-    "📊 السوق",
-    "سوق النقاط",
-    "/market",
+BUY_POINTS_TEXTS = {
     "💰 شراء النقاط",
+    "شراء النقاط",
+    "💳 شراء النقاط",
+    "/buy_points",
+    "/payments",
 }
 
 BUY_ZAIN_TEXTS = {"💳 شراء عبر زين كاش"}
@@ -39,10 +41,10 @@ MY_ORDERS_TEXTS = {"📜 طلباتي"}
 GUIDE_TEXTS = {"📘 تعليمات الشراء"}
 PRICES_TEXTS = {"💲 أسعار النقاط"}
 BACK_TEXTS = {"⬅️ رجوع", "⬅️ رجوع للقائمة الرئيسية", "رجوع"}
+CANCEL_TEXTS = {"إلغاء", "الغاء", "❌ إلغاء", "❌ إلغاء العملية", "/cancel"}
 
 
 class BuyPointsStates(StatesGroup):
-    waiting_method = State()
     waiting_amount_iqd = State()
     waiting_proof_order_id = State()
     waiting_proof_file = State()
@@ -57,7 +59,7 @@ def _is_admin(user_id: int) -> bool:
 
 def _to_int(value, default: int = 0) -> int:
     try:
-        return int(str(value or "").replace(",", "").strip())
+        return int(str(value or "").replace(",", "").replace(" ", "").strip())
     except Exception:
         return default
 
@@ -76,6 +78,10 @@ def _fmt_points(value: int) -> str:
 def _safe_name(value: str | None) -> str:
     text = str(value or "").strip()
     return escape(text) if text else "مستخدم"
+
+
+def _is_cancel_text(text: str) -> bool:
+    return str(text or "").strip() in CANCEL_TEXTS
 
 
 async def _points_per_usd() -> int:
@@ -100,8 +106,8 @@ async def _calc_points_from_iqd(amount_iqd: int) -> tuple[float, int]:
     points_per_usd = await _points_per_usd()
     iqd_per_usd = await _iqd_per_usd()
 
-    amount_usd = amount_iqd / iqd_per_usd
-    points = int(round(amount_usd * points_per_usd))
+    amount_usd = float(amount_iqd) / float(iqd_per_usd)
+    points = int(round(amount_usd * float(points_per_usd)))
     return amount_usd, points
 
 
@@ -109,43 +115,45 @@ def _build_intro(full_name: str, balance: int) -> str:
     return (
         "💰 <b>شراء النقاط</b>\n\n"
         f"أهلاً بك <b>{full_name}</b>\n"
-        "هذا القسم مخصص لشراء النقاط بشكل مباشر، ويصل الطلب إلى الأدمن للمراجعة والموافقة.\n\n"
+        "هذا القسم مخصص لشحن وشراء النقاط داخل البوت بطريقة مباشرة ومنظمة.\n\n"
         "━━━━━━━━━━━━━━━\n"
-        "<b>💳 وضعك الحالي</b>\n\n"
+        "<b>💳 معلوماتك الحالية</b>\n\n"
         f"• <b>رصيدك الحالي:</b> {_fmt_points(balance)} نقطة\n\n"
         "━━━━━━━━━━━━━━━\n"
-        "<b>📌 ما الذي يمكنك فعله هنا؟</b>\n\n"
+        "<b>📌 الخيارات المتاحة</b>\n\n"
         "• شراء عبر زين كاش\n"
         "• شراء عبر ماستر كارد\n"
         "• رفع إثبات الدفع\n"
         "• متابعة طلباتك\n"
         "• مراجعة الأسعار والتعليمات\n\n"
         "━━━━━━━━━━━━━━━\n"
-        "<b>⚡ طريقة العمل</b>\n\n"
+        "<b>⚡ آلية الشراء</b>\n\n"
         "1) تختار وسيلة الدفع\n"
         "2) ترسل المبلغ بالدينار العراقي\n"
-        "3) ينفتح لك طلب شراء مباشر\n"
+        "3) ينفتح لك طلب شراء جديد\n"
         "4) ترفع إثبات الدفع\n"
         "5) يصل الطلب إلى الأدمن للمراجعة\n"
-        "6) بعد الموافقة تنضاف النقاط إلى رصيدك"
+        "6) بعد الموافقة تتم إضافة النقاط إلى رصيدك"
     )
 
 
 def _build_prices_text(points_per_usd: int, iqd_per_usd: int) -> str:
-    points_5k = points_per_usd
-    points_10k = points_per_usd * 2
-    points_20k = points_per_usd * 4
+    points_1 = points_per_usd
+    points_2 = points_per_usd * 2
+    points_4 = points_per_usd * 4
+    points_10 = points_per_usd * 10
 
     return (
         "💲 <b>أسعار النقاط</b>\n\n"
         f"• <b>1$</b> = <b>{_fmt_points(points_per_usd)}</b> نقطة\n"
         f"• <b>1$</b> = <b>{_fmt_points(iqd_per_usd)}</b> د.ع\n\n"
         "━━━━━━━━━━━━━━━\n"
-        "<b>أمثلة سريعة</b>\n\n"
-        f"• <b>{_fmt_points(iqd_per_usd)}</b> د.ع ≈ <b>{_fmt_points(points_5k)}</b> نقطة\n"
-        f"• <b>{_fmt_points(iqd_per_usd * 2)}</b> د.ع ≈ <b>{_fmt_points(points_10k)}</b> نقطة\n"
-        f"• <b>{_fmt_points(iqd_per_usd * 4)}</b> د.ع ≈ <b>{_fmt_points(points_20k)}</b> نقطة\n\n"
-        "📌 السعر الفعلي النهائي يُحسب تلقائياً داخل الطلب عند إدخال المبلغ."
+        "<b>📌 أمثلة سريعة</b>\n\n"
+        f"• <b>{_fmt_points(iqd_per_usd)}</b> د.ع ≈ <b>{_fmt_points(points_1)}</b> نقطة\n"
+        f"• <b>{_fmt_points(iqd_per_usd * 2)}</b> د.ع ≈ <b>{_fmt_points(points_2)}</b> نقطة\n"
+        f"• <b>{_fmt_points(iqd_per_usd * 4)}</b> د.ع ≈ <b>{_fmt_points(points_4)}</b> نقطة\n"
+        f"• <b>{_fmt_points(iqd_per_usd * 10)}</b> د.ع ≈ <b>{_fmt_points(points_10)}</b> نقطة\n\n"
+        "📌 السعر النهائي يُحسب تلقائياً داخل الطلب حسب المبلغ الذي ترسله."
     )
 
 
@@ -155,10 +163,10 @@ def _build_guide_text() -> str:
         "• اختر وسيلة الدفع المناسبة لك\n"
         "• أرسل المبلغ الذي تريد شراء نقاط مقابله بالدينار العراقي\n"
         "• بعد إنشاء الطلب، ارفع إثبات الدفع\n"
-        "• لا ترفع نفس الإثبات مرتين\n"
+        "• لا ترفع نفس الإثبات أكثر من مرة\n"
         "• الطلب يبقى معلقاً لحين مراجعة الأدمن\n"
         "• بعد الموافقة تنضاف النقاط مباشرة إلى رصيدك\n\n"
-        "🛡️ للحفاظ على سرعة المعالجة:\n"
+        "🛡️ لتسريع المعالجة:\n"
         "• تأكد من وضوح الإثبات\n"
         "• لا ترسل أكثر من إثبات لنفس الطلب\n"
         "• تابع حالة طلباتك من قسم <b>طلباتي</b>"
@@ -168,11 +176,12 @@ def _build_guide_text() -> str:
 def _build_method_request_text(method_name: str) -> str:
     return (
         f"💳 <b>{escape(method_name)}</b>\n\n"
-        "أرسل الآن المبلغ الذي دفعتَه أو تريد شراء نقاط مقابله <b>بالدينار العراقي فقط</b>.\n\n"
-        "مثال:\n"
+        "أرسل الآن المبلغ الذي تريد شراء نقاط مقابله <b>بالدينار العراقي فقط</b>.\n\n"
+        "أمثلة:\n"
         "<code>5000</code>\n"
         "<code>13200</code>\n"
-        "<code>26400</code>"
+        "<code>26400</code>\n\n"
+        "للإلغاء أرسل: <b>إلغاء</b>"
     )
 
 
@@ -187,21 +196,18 @@ def _build_order_created_text(
     return (
         "✅ <b>تم إنشاء طلب الشراء بنجاح</b>\n\n"
         f"• <b>رقم الطلب:</b> #{order_id}\n"
-        f"• <b>الطريقة:</b> {escape(method)}\n"
+        f"• <b>طريقة الدفع:</b> {escape(method)}\n"
         f"• <b>المبلغ:</b> {_fmt_points(amount_iqd)} د.ع\n"
         f"• <b>بالدولار تقريباً:</b> {amount_usd:.2f}$\n"
         f"• <b>النقاط المتوقعة:</b> {_fmt_points(points)} نقطة\n"
-        f"• <b>الحالة:</b> pending\n\n"
+        "• <b>الحالة:</b> pending\n\n"
         "📤 الآن ادخل على <b>رفع إثبات دفع</b> وأرسل رقم الطلب ثم الإثبات."
     )
 
 
 def _build_orders_text(rows: list) -> str:
     if not rows:
-        return (
-            "📜 <b>طلباتي</b>\n\n"
-            "لا توجد لديك طلبات شراء حالياً."
-        )
+        return "📜 <b>طلباتي</b>\n\nلا توجد لديك طلبات شراء حالياً."
 
     text = "📜 <b>طلباتي</b>\n\n"
     for row in rows[:15]:
@@ -221,15 +227,16 @@ def _build_proof_request_text() -> str:
         "📤 <b>رفع إثبات دفع</b>\n\n"
         "أرسل أولاً <b>رقم الطلب</b> الذي تريد ربط الإثبات به.\n\n"
         "مثال:\n"
-        "<code>12</code>"
+        "<code>12</code>\n\n"
+        "للإلغاء أرسل: <b>إلغاء</b>"
     )
 
 
 def _build_proof_wait_text(order_id: int) -> str:
     return (
         "📎 <b>تم تحديد الطلب</b>\n\n"
-        f"رقم الطلب: <b>#{order_id}</b>\n\n"
-        "الآن أرسل الإثبات كصورة أو ملف."
+        f"• رقم الطلب: <b>#{order_id}</b>\n\n"
+        "الآن أرسل الإثبات كصورة أو ملف واضح."
     )
 
 
@@ -273,6 +280,30 @@ def _build_admin_payment_notice(
     )
 
 
+
+def _admin_user_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💬 فتح محادثة المستخدم",
+                    url=f"tg://user?id={user_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ قبول الطلب",
+                    callback_data=f"admin:payment:paid:{user_id}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ رفض الطلب",
+                    callback_data=f"admin:payment:fail:{user_id}",
+                ),
+            ],
+        ]
+    )
+
+
 def _menu_for(message: Message):
     is_admin = _is_admin(message.from_user.id) if message.from_user else False
     return payments_menu(user_id=message.from_user.id, is_admin=is_admin)
@@ -281,6 +312,19 @@ def _menu_for(message: Message):
 def _main_menu_for(message: Message):
     is_admin = _is_admin(message.from_user.id) if message.from_user else False
     return main_menu(user_id=message.from_user.id, is_admin=is_admin)
+
+
+async def _fetch_my_orders(user_id: int):
+    return await fetch_all(
+        """
+        SELECT *
+        FROM payment_orders
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT 15
+        """,
+        user_id,
+    )
 
 
 @router.message(F.text.in_(BACK_TEXTS))
@@ -292,8 +336,10 @@ async def back_to_main(message: Message, state: FSMContext):
     )
 
 
-@router.message(F.text.in_(MARKET_TEXTS))
-async def market_handler(message: Message, state: FSMContext):
+@router.message(Command("buy_points"))
+@router.message(Command("payments"))
+@router.message(F.text.in_(BUY_POINTS_TEXTS))
+async def buy_points_handler(message: Message, state: FSMContext):
     if not message.from_user:
         return
 
@@ -301,7 +347,7 @@ async def market_handler(message: Message, state: FSMContext):
 
     user = await get_user(message.from_user.id)
     if not user:
-        await message.answer("❌ اكتب /start أولًا.")
+        await message.answer("❌ اكتب /start أولاً.")
         return
 
     balance = _to_int(user["balance"])
@@ -316,6 +362,9 @@ async def market_handler(message: Message, state: FSMContext):
 
 @router.message(F.text.in_(BUY_ZAIN_TEXTS))
 async def buy_zain_handler(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    await state.clear()
     await state.set_state(BuyPointsStates.waiting_amount_iqd)
     await state.update_data(method="زين كاش")
     await message.answer(
@@ -327,6 +376,9 @@ async def buy_zain_handler(message: Message, state: FSMContext):
 
 @router.message(F.text.in_(BUY_MASTER_TEXTS))
 async def buy_master_handler(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    await state.clear()
     await state.set_state(BuyPointsStates.waiting_amount_iqd)
     await state.update_data(method="ماستر كارد")
     await message.answer(
@@ -341,9 +393,18 @@ async def amount_iqd_handler(message: Message, state: FSMContext):
     if not message.from_user:
         return
 
-    amount_iqd = _to_int(message.text)
+    text = (message.text or "").strip()
+    if _is_cancel_text(text):
+        await state.clear()
+        await message.answer(
+            "✅ تم إلغاء عملية شراء النقاط.",
+            reply_markup=_menu_for(message),
+        )
+        return
+
+    amount_iqd = _to_int(text)
     if amount_iqd <= 0:
-        await message.answer("❌ أرسل مبلغ صحيح بالدينار العراقي.")
+        await message.answer("❌ أرسل مبلغاً صحيحاً بالدينار العراقي.")
         return
 
     data = await state.get_data()
@@ -354,15 +415,35 @@ async def amount_iqd_handler(message: Message, state: FSMContext):
         return
 
     amount_usd, points = await _calc_points_from_iqd(amount_iqd)
-    payment_id = await create_payment_order(
-        user_id=message.from_user.id,
-        provider="manual_admin",
-        method=method,
-        amount_iqd=amount_iqd,
-        amount_usd=amount_usd,
-        points=points,
-        external_id=None,
-    )
+    if points <= 0:
+        await message.answer("❌ تعذر حساب النقاط لهذا المبلغ.")
+        return
+
+    try:
+        payment_id = await create_payment_order(
+            user_id=message.from_user.id,
+            provider="manual_admin",
+            method=method,
+            amount_iqd=amount_iqd,
+            amount_usd=amount_usd,
+            points=points,
+            external_id=None,
+        )
+    except TypeError:
+        payment_id = await create_payment_order(
+            user_id=message.from_user.id,
+            method=method,
+            amount_iqd=amount_iqd,
+            amount_usd=amount_usd,
+            points=points,
+        )
+    except Exception:
+        payment_id = None
+
+    if not payment_id:
+        await state.clear()
+        await message.answer("❌ تعذر إنشاء طلب الشراء حالياً. حاول مرة أخرى.")
+        return
 
     await state.clear()
 
@@ -393,6 +474,26 @@ async def amount_iqd_handler(message: Message, state: FSMContext):
                 proof_file_id=None,
             ),
             parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="💬 مراسلة المستخدم",
+                            url=f"tg://user?id={message.from_user.id}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="✅ قبول الطلب",
+                            callback_data=f"admin:payment:paid:{payment_id}",
+                        ),
+                        InlineKeyboardButton(
+                            text="❌ رفض الطلب",
+                            callback_data=f"admin:payment:fail:{payment_id}",
+                        ),
+                    ],
+                ]
+            ),
         )
     except Exception:
         pass
@@ -400,6 +501,9 @@ async def amount_iqd_handler(message: Message, state: FSMContext):
 
 @router.message(F.text.in_(UPLOAD_PROOF_TEXTS))
 async def upload_proof_start(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+    await state.clear()
     await state.set_state(BuyPointsStates.waiting_proof_order_id)
     await message.answer(
         _build_proof_request_text(),
@@ -413,7 +517,16 @@ async def upload_proof_order_id(message: Message, state: FSMContext):
     if not message.from_user:
         return
 
-    order_id = _to_int(message.text)
+    text = (message.text or "").strip()
+    if _is_cancel_text(text):
+        await state.clear()
+        await message.answer(
+            "✅ تم إلغاء رفع الإثبات.",
+            reply_markup=_menu_for(message),
+        )
+        return
+
+    order_id = _to_int(text)
     if order_id <= 0:
         await message.answer("❌ أرسل رقم طلب صحيح.")
         return
@@ -468,7 +581,15 @@ async def upload_proof_file(message: Message, state: FSMContext):
         await message.answer("❌ هذا الإثبات مرفوع مسبقاً على طلب آخر.")
         return
 
-    await set_payment_proof_file(order_id, file_id)
+    try:
+        ok = await set_payment_proof_file(order_id, file_id)
+    except Exception:
+        ok = False
+
+    if ok is False:
+        await message.answer("❌ تعذر حفظ الإثبات. حاول مرة أخرى.")
+        return
+
     order = await get_payment_order(order_id)
 
     await state.clear()
@@ -494,9 +615,43 @@ async def upload_proof_file(message: Message, state: FSMContext):
                 proof_file_id=file_id,
             ),
             parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="💬 مراسلة المستخدم",
+                            url=f"tg://user?id={message.from_user.id}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="✅ قبول الطلب",
+                            callback_data=f"admin:payment:paid:{order_id}",
+                        ),
+                        InlineKeyboardButton(
+                            text="❌ رفض الطلب",
+                            callback_data=f"admin:payment:fail:{order_id}",
+                        ),
+                    ],
+                ]
+            ),
         )
     except Exception:
         pass
+
+
+@router.message(BuyPointsStates.waiting_proof_file, F.text)
+async def upload_proof_text_fallback(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if _is_cancel_text(text):
+        await state.clear()
+        await message.answer(
+            "✅ تم إلغاء رفع الإثبات.",
+            reply_markup=_menu_for(message),
+        )
+        return
+
+    await message.answer("❌ أرسل الإثبات كصورة أو ملف فقط.")
 
 
 @router.message(F.text.in_(MY_ORDERS_TEXTS))
@@ -504,19 +659,11 @@ async def my_orders_handler(message: Message):
     if not message.from_user:
         return
 
-    rows = await fetch_my_orders(message.from_user.id)
+    rows = await _fetch_my_orders(message.from_user.id)
     await message.answer(
         _build_orders_text(rows),
         parse_mode="HTML",
         reply_markup=_menu_for(message),
-    )
-
-
-async def fetch_my_orders(user_id: int):
-    from app.services.db import fetch_all
-    return await fetch_all(
-        "SELECT * FROM payment_orders WHERE user_id = ? ORDER BY id DESC LIMIT 15",
-        user_id,
     )
 
 

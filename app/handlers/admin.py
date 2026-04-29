@@ -8,12 +8,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.keyboards import admin_menu, cancel_menu, main_menu
 from app.services.db import (
@@ -45,6 +40,377 @@ from app.services.db import (
 router = Router()
 
 ADMIN_ID = 6801424999
+
+# =========================================================
+# إدارة شراء النقاط والقروض - كشف كامل + موافقة/رفض
+# =========================================================
+def _admin_review_kb(kind: str, order_id: int):
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ موافقة", callback_data=f"adminreview:{kind}:ok:{order_id}"),
+            InlineKeyboardButton(text="❌ رفض", callback_data=f"adminreview:{kind}:no:{order_id}"),
+        ],
+        [InlineKeyboardButton(text="🔄 تحديث", callback_data=f"adminreview:{kind}:list")]
+    ])
+
+
+async def _payment_text(row: dict) -> str:
+    from html import escape
+    from app.services.db import get_user
+
+    user = await get_user(int(row.get("user_id") or 0))
+    name = escape(str((user or {}).get("full_name") or "غير محدد"))
+    username = str((user or {}).get("username") or "")
+    username = f"@{escape(username)}" if username else "بدون"
+
+    points = int(row.get("points") or 0)
+    iqd = int(row.get("amount_iqd") or row.get("amount") or 0)
+    usd = float(row.get("amount_usd") or (iqd / 1320 if iqd else points / 5000))
+
+    return (
+        "💳 <b>كشف طلب شراء نقاط</b>\n\n"
+        f"• رقم الطلب: <b>#{row.get('id')}</b>\n"
+        f"• الحالة: <b>{escape(str(row.get('status') or 'pending'))}</b>\n\n"
+        f"👤 الاسم: <b>{name}</b>\n"
+        f"• اليوزر: <b>{username}</b>\n"
+        f"• ID: <code>{row.get('user_id')}</code>\n\n"
+        f"💰 النقاط: <b>{points:,}</b>\n"
+        f"• المبلغ بالدينار: <b>{iqd:,} د.ع</b>\n"
+        f"• المبلغ بالدولار: <b>{usd:,.2f}$</b>\n"
+        f"• الطريقة: <b>{escape(str(row.get('method') or 'غير محدد'))}</b>\n"
+        f"• الإثبات: <code>{escape(str(row.get('proof_file_id') or 'لا يوجد'))}</code>"
+    )
+
+
+async def _loan_text(row: dict) -> str:
+    from html import escape
+    from app.services.db import get_user
+
+    user = await get_user(int(row.get("user_id") or 0))
+    name = escape(str((user or {}).get("full_name") or "غير محدد"))
+    username = str((user or {}).get("username") or "")
+    username = f"@{escape(username)}" if username else "بدون"
+
+    principal = int(row.get("principal") or row.get("amount") or 0)
+    return (
+        "🏦 <b>كشف طلب قرض</b>\n\n"
+        f"• رقم القرض: <b>#{row.get('id')}</b>\n"
+        f"• الحالة: <b>{escape(str(row.get('status') or 'pending'))}</b>\n\n"
+        f"👤 الاسم: <b>{name}</b>\n"
+        f"• اليوزر: <b>{username}</b>\n"
+        f"• ID: <code>{row.get('user_id')}</code>\n\n"
+        f"💰 مبلغ القرض: <b>{principal:,}</b> نقطة\n"
+        f"• إجمالي السداد: <b>{int(row.get('total_repay') or 0):,}</b>\n"
+        f"• القسط الشهري: <b>{int(row.get('monthly_installment') or 0):,}</b>\n"
+        f"• المدة: <b>{int(row.get('plan_months') or row.get('months') or 0)}</b> شهر\n"
+        f"• الفائدة: <b>{float(row.get('interest_rate') or 0):.1f}%</b>"
+    )
+
+
+@router.message(F.text == "💳 طلبات شراء النقاط")
+async def admin_payments_review(message: Message):
+    if not message.from_user or int(message.from_user.id) != int(ADMIN_ID):
+        return
+    from app.services.db import get_pending_payment_orders
+    rows = await get_pending_payment_orders(30)
+    if not rows:
+        await message.answer("✅ لا توجد طلبات شراء نقاط معلقة.")
+        return
+    await message.answer(f"💳 طلبات شراء النقاط المعلقة: <b>{len(rows)}</b>", parse_mode="HTML")
+    for row in rows:
+        oid = int(row.get("id") or 0)
+        await message.answer(await _payment_text(row), parse_mode="HTML", reply_markup=_admin_review_kb("pay", oid))
+
+
+@router.message(F.text == "💳 عرض القروض")
+@router.message(F.text == "🏦 طلبات القروض")
+async def admin_loans_review(message: Message):
+    if not message.from_user or int(message.from_user.id) != int(ADMIN_ID):
+        return
+    from app.services.db import get_pending_loan_requests
+    rows = await get_pending_loan_requests(30)
+    if not rows:
+        await message.answer("✅ لا توجد طلبات قروض معلقة.")
+        return
+    await message.answer(f"🏦 طلبات القروض المعلقة: <b>{len(rows)}</b>", parse_mode="HTML")
+    for row in rows:
+        oid = int(row.get("id") or 0)
+        await message.answer(await _loan_text(row), parse_mode="HTML", reply_markup=_admin_review_kb("loan", oid))
+
+
+@router.callback_query(F.data.startswith("adminreview:pay:"))
+async def admin_payment_action(callback):
+    if not callback.from_user or int(callback.from_user.id) != int(ADMIN_ID):
+        await callback.answer("غير مصرح", show_alert=True); return
+
+    _, _, action, oid = callback.data.split(":")
+    oid = int(oid)
+
+    if action == "list":
+        await callback.answer("افتح زر طلبات شراء النقاط من لوحة الأدمن")
+        return
+
+    from app.services.db import fetch_one, mark_payment_order_paid, mark_payment_order_failed
+    if action == "ok":
+        result = await mark_payment_order_paid(oid, callback.from_user.id, "قبول من المالك")
+        if isinstance(result, tuple):
+            ok, msg = result[0], result[1] if len(result) > 1 else "تم قبول الطلب"
+        else:
+            ok, msg = bool(result), "تم قبول الطلب"
+    else:
+        result = await mark_payment_order_failed(oid, callback.from_user.id, "رفض من المالك")
+        if isinstance(result, tuple):
+            ok, msg = result[0], result[1] if len(result) > 1 else "تم رفض الطلب"
+        else:
+            ok, msg = bool(result), "تم رفض الطلب"
+
+    if not ok:
+        await callback.answer(str(msg), show_alert=True); return
+
+    row = await fetch_one("SELECT * FROM payment_orders WHERE id=?", oid)
+    if row:
+        try:
+            txt = "✅ تمت الموافقة على طلب شراء النقاط وتمت إضافة النقاط." if action == "ok" else "❌ تم رفض طلب شراء النقاط."
+            await callback.bot.send_message(int(row["user_id"]), txt)
+        except Exception:
+            pass
+
+    await callback.message.edit_text(("✅" if action == "ok" else "❌") + f" <b>{msg}</b>", parse_mode="HTML")
+    await callback.answer("تم التنفيذ")
+
+
+@router.callback_query(F.data.startswith("adminreview:loan:"))
+async def admin_loan_action(callback):
+    if not callback.from_user or int(callback.from_user.id) != int(ADMIN_ID):
+        await callback.answer("غير مصرح", show_alert=True); return
+
+    _, _, action, oid = callback.data.split(":")
+    oid = int(oid)
+
+    if action == "list":
+        await callback.answer("افتح زر عرض القروض من لوحة الأدمن")
+        return
+
+    from app.services.db import fetch_one, approve_loan_request, reject_loan_request
+    if action == "ok":
+        ok, msg = await approve_loan_request(oid, callback.from_user.id, "قبول من المالك")
+    else:
+        ok, msg = await reject_loan_request(oid, callback.from_user.id, "رفض من المالك")
+
+    if not ok:
+        await callback.answer(msg, show_alert=True); return
+
+    row = await fetch_one("SELECT * FROM loans WHERE id=?", oid)
+    if row:
+        try:
+            txt = "✅ تمت الموافقة على قرضك وتم صرفه إلى رصيدك." if action == "ok" else "❌ تم رفض طلب القرض."
+            await callback.bot.send_message(int(row["user_id"]), txt)
+        except Exception:
+            pass
+
+    await callback.message.edit_text(("✅" if action == "ok" else "❌") + f" <b>{msg}</b>", parse_mode="HTML")
+    await callback.answer("تم التنفيذ")
+
+
+# =========================================================
+# إدارة السحب المطورة - كشف كامل + موافقة/رفض
+# =========================================================
+async def _admin_withdraw_details_text(order: dict) -> str:
+    from html import escape
+    from app.services.db import get_user
+
+    def to_int(v):
+        try:
+            return int(float(v or 0))
+        except Exception:
+            return 0
+
+    user_id = to_int(order.get("user_id"))
+    user = await get_user(user_id)
+
+    full_name = str((user or {}).get("full_name") or "غير محدد")
+    username = str((user or {}).get("username") or "")
+    username_text = f"@{escape(username)}" if username else "بدون"
+
+    amount = to_int(order.get("points") or order.get("amount"))
+    method = str(order.get("method") or "غير محدد")
+    wallet_info = str(order.get("wallet_info") or "غير محدد")
+    created_at = str(order.get("created_at") or "غير محدد")
+    status = str(order.get("status") or "pending")
+
+    usd = amount / 5000
+    iqd = usd * 1320
+
+    return (
+        "📤 <b>كشف طلب سحب</b>\n\n"
+        f"• رقم الطلب: <b>#{to_int(order.get('id'))}</b>\n"
+        f"• الحالة: <b>{escape(status)}</b>\n\n"
+        f"👤 <b>معلومات المستخدم</b>\n"
+        f"• الاسم: <b>{escape(full_name)}</b>\n"
+        f"• اليوزر: <b>{username_text}</b>\n"
+        f"• ID: <code>{user_id}</code>\n\n"
+        f"💰 <b>معلومات السحب</b>\n"
+        f"• النقاط: <b>{amount:,}</b>\n"
+        f"• بالدولار: <b>{usd:,.2f}$</b>\n"
+        f"• بالدينار: <b>{iqd:,.0f} د.ع</b>\n"
+        f"• الوسيلة: <b>{escape(method)}</b>\n"
+        f"• البيانات: <code>{escape(wallet_info)}</code>\n"
+        f"• وقت الطلب: <b>{escape(created_at)}</b>"
+    )
+
+
+def _admin_withdraw_action_kb(order_id: int):
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ موافقة", callback_data=f"adminwithdraw:paid:{order_id}"),
+                InlineKeyboardButton(text="❌ رفض", callback_data=f"adminwithdraw:fail:{order_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🔄 تحديث القائمة", callback_data="adminwithdraw:list"),
+            ],
+        ]
+    )
+
+
+@router.message(F.text == "📤 إدارة السحب")
+async def admin_withdraw_list_message(message: Message):
+    if not message.from_user or int(message.from_user.id) != int(ADMIN_ID):
+        return
+
+    from app.services.db import get_pending_withdraw_orders
+
+    orders = await get_pending_withdraw_orders(30)
+
+    if not orders:
+        await message.answer("✅ لا توجد طلبات سحب معلقة حالياً.")
+        return
+
+    await message.answer(f"📤 <b>طلبات السحب المعلقة</b>\n\nعدد الطلبات: <b>{len(orders)}</b>", parse_mode="HTML")
+
+    for order in orders:
+        order_id = int(order.get("id") or 0)
+        await message.answer(
+            await _admin_withdraw_details_text(order),
+            parse_mode="HTML",
+            reply_markup=_admin_withdraw_action_kb(order_id),
+        )
+
+
+@router.callback_query(F.data == "adminwithdraw:list")
+async def admin_withdraw_list_callback(callback):
+    if not callback.from_user or int(callback.from_user.id) != int(ADMIN_ID):
+        await callback.answer("غير مصرح", show_alert=True)
+        return
+
+    from app.services.db import get_pending_withdraw_orders
+
+    orders = await get_pending_withdraw_orders(30)
+
+    if not orders:
+        await callback.message.answer("✅ لا توجد طلبات سحب معلقة حالياً.")
+        await callback.answer()
+        return
+
+    await callback.message.answer(f"📤 <b>طلبات السحب المعلقة</b>\n\nعدد الطلبات: <b>{len(orders)}</b>", parse_mode="HTML")
+
+    for order in orders:
+        order_id = int(order.get("id") or 0)
+        await callback.message.answer(
+            await _admin_withdraw_details_text(order),
+            parse_mode="HTML",
+            reply_markup=_admin_withdraw_action_kb(order_id),
+        )
+
+    await callback.answer("تم التحديث")
+
+
+@router.callback_query(F.data.startswith("adminwithdraw:paid:"))
+async def admin_withdraw_paid_callback(callback):
+    if not callback.from_user or int(callback.from_user.id) != int(ADMIN_ID):
+        await callback.answer("غير مصرح", show_alert=True)
+        return
+
+    from app.services.db import fetch_one, mark_withdraw_paid
+
+    order_id = int((callback.data or "").split(":")[-1])
+
+    ok, msg = await mark_withdraw_paid(
+        order_id,
+        callback.from_user.id,
+        "تمت الموافقة من لوحة الأدمن",
+    )
+
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+
+    order = await fetch_one("SELECT * FROM withdraw_orders WHERE id=?", order_id)
+
+    if order:
+        try:
+            await callback.bot.send_message(
+                int(order["user_id"]),
+                f"✅ تمت الموافقة على طلب السحب #{order_id}.\nسيتم تنفيذ التحويل حسب بياناتك.",
+            )
+        except Exception:
+            pass
+
+    try:
+        await callback.message.edit_text(
+            f"✅ <b>تمت الموافقة على طلب السحب #{order_id}</b>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await callback.answer("تمت الموافقة")
+
+
+@router.callback_query(F.data.startswith("adminwithdraw:fail:"))
+async def admin_withdraw_fail_callback(callback):
+    if not callback.from_user or int(callback.from_user.id) != int(ADMIN_ID):
+        await callback.answer("غير مصرح", show_alert=True)
+        return
+
+    from app.services.db import fetch_one, mark_withdraw_failed
+
+    order_id = int((callback.data or "").split(":")[-1])
+
+    ok, msg = await mark_withdraw_failed(
+        order_id,
+        callback.from_user.id,
+        "تم الرفض من لوحة الأدمن",
+    )
+
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+
+    order = await fetch_one("SELECT * FROM withdraw_orders WHERE id=?", order_id)
+
+    if order:
+        try:
+            await callback.bot.send_message(
+                int(order["user_id"]),
+                f"❌ تم رفض طلب السحب #{order_id}.\nتم إرجاع المبلغ إلى رصيدك.",
+            )
+        except Exception:
+            pass
+
+    try:
+        await callback.message.edit_text(
+            f"❌ <b>تم رفض طلب السحب #{order_id}</b>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    await callback.answer("تم الرفض")
+
 BAGHDAD_TZ = timezone(timedelta(hours=3))
 
 BACK_TEXTS = {"⬅️ رجوع", "رجوع", "عودة", "⬅️ رجوع للقائمة الرئيسية"}
@@ -96,6 +462,13 @@ class AdminStates(StatesGroup):
     waiting_support_publish_type = State()
     waiting_support_publish_hours = State()
 
+    waiting_link_target_value = State()
+    waiting_link_button_text = State()
+    waiting_link_button_url = State()
+    waiting_link_count = State()
+    waiting_link_hours = State()
+    waiting_link_points = State()
+
     waiting_force_chat_title = State()
     waiting_force_chat_username = State()
     waiting_force_chat_id = State()
@@ -107,7 +480,7 @@ class AdminStates(StatesGroup):
 
 
 # =========================================================
-# أدوات مساعدة
+# أدوات عامة
 # =========================================================
 def _is_admin(user_id: int) -> bool:
     try:
@@ -195,16 +568,22 @@ def _status_label(status: str | None) -> str:
         "active": "✅ نشط",
         "late": "⚠️ متأخر",
         "closed": "✅ مغلق",
+        "paid": "✅ مدفوع",
+        "failed": "❌ فشل",
     }
     return mapping.get(str(status or "").strip(), _safe_text(status, "غير معروف"))
 
 
-async def _table_exists(table_name: str) -> bool:
-    row = await fetch_one(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
-        table_name,
+def _back_open_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:open")]]
     )
-    return bool(row)
+
+
+def _simple_back_to(section: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ رجوع", callback_data=section)]]
+    )
 
 
 def _admin_inline() -> InlineKeyboardMarkup:
@@ -259,17 +638,12 @@ def _admin_inline() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _back_open_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:open")]]
-    )
-
-
 def _link_settings_kb() -> InlineKeyboardMarkup:
     rows = [
+        [InlineKeyboardButton(text="🆕 إنشاء بطاقة رابط", callback_data="admin:link_create_post")],
         [
-            InlineKeyboardButton(text="✏️ نص الزر", callback_data="admin:link_set_text"),
-            InlineKeyboardButton(text="🔗 رابط الزر", callback_data="admin:link_set_url"),
+            InlineKeyboardButton(text="✏️ نص الزر الافتراضي", callback_data="admin:link_set_text"),
+            InlineKeyboardButton(text="🔗 رابط الزر الافتراضي", callback_data="admin:link_set_url"),
         ],
         [
             InlineKeyboardButton(text="📢 نوع النشر", callback_data="admin:link_set_publish_type"),
@@ -279,47 +653,64 @@ def _link_settings_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="✅ تفعيل الزر", callback_data="admin:link_enable"),
             InlineKeyboardButton(text="⛔ تعطيل الزر", callback_data="admin:link_disable"),
         ],
-        [
-            InlineKeyboardButton(text="👁️ عرض الإعدادات", callback_data="admin:link_preview"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:open"),
-        ],
+        [InlineKeyboardButton(text="👁️ عرض الإعدادات", callback_data="admin:link_preview")],
+        [InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:open")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _link_target_type_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📢 قناة", callback_data="admin:link_target_type:channel"),
+                InlineKeyboardButton(text="👥 مجموعة", callback_data="admin:link_target_type:group"),
+            ],
+            [InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:link_settings")],
+        ]
+    )
+
+
+def _link_post_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ تأكيد الإنشاء والإرسال", callback_data="admin:link_post_confirm"),
+                InlineKeyboardButton(text="❌ إلغاء", callback_data="admin:open"),
+            ]
+        ]
+    )
 
 
 def _force_join_kb() -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton(text="➕ إضافة قناة/مجموعة", callback_data="admin:force_add"),
-            InlineKeyboardButton(text="📋 عرض الكل", callback_data="admin:force_list"),
-        ],
-        [
-            InlineKeyboardButton(text="✅ تفعيل الإجباري", callback_data="admin:force_toggle_on"),
-            InlineKeyboardButton(text="⛔ تعطيل الإجباري", callback_data="admin:force_toggle_off"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:open"),
-        ],
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="➕ إضافة قناة/مجموعة", callback_data="admin:force_add"),
+                InlineKeyboardButton(text="📋 عرض الكل", callback_data="admin:force_list"),
+            ],
+            [
+                InlineKeyboardButton(text="✅ تفعيل الإجباري", callback_data="admin:force_toggle_on"),
+                InlineKeyboardButton(text="⛔ تعطيل الإجباري", callback_data="admin:force_toggle_off"),
+            ],
+            [InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:open")],
+        ]
+    )
 
 
 def _force_join_manage_item_kb(item_id: int, enabled: int) -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton(
-                text="✅ تعطيل" if enabled else "✅ تفعيل",
-                callback_data=f"admin:force_switch:{item_id}:{0 if enabled else 1}",
-            ),
-            InlineKeyboardButton(text="🗑️ حذف", callback_data=f"admin:force_delete:{item_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:force_list"),
-        ],
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ تعطيل" if enabled else "✅ تفعيل",
+                    callback_data=f"admin:force_switch:{item_id}:{0 if enabled else 1}",
+                ),
+                InlineKeyboardButton(text="🗑️ حذف", callback_data=f"admin:force_delete:{item_id}"),
+            ],
+            [InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:force_list")],
+        ]
+    )
 
 
 def _withdraw_item_kb(order_id: int) -> InlineKeyboardMarkup:
@@ -367,6 +758,14 @@ def _kyc_item_kb(request_id: int) -> InlineKeyboardMarkup:
     )
 
 
+async def _table_exists(table_name: str) -> bool:
+    row = await fetch_one(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+        table_name,
+    )
+    return bool(row)
+
+
 async def _admin_required(target: Message | CallbackQuery) -> bool:
     user = target.from_user
     if not user or not _is_admin(user.id):
@@ -378,6 +777,16 @@ async def _admin_required(target: Message | CallbackQuery) -> bool:
     return True
 
 
+def _parse_callback_tail(data: str, expected_parts: int) -> list[str]:
+    parts = (data or "").split(":")
+    if len(parts) < expected_parts:
+        return []
+    return parts
+
+
+# =========================================================
+# نصوص ديناميكية
+# =========================================================
 async def _get_admin_stats_text() -> str:
     stats = await get_admin_stats()
     total_users = _to_int(stats.get("users_count"))
@@ -439,14 +848,13 @@ async def _get_support_settings_text() -> str:
     return (
         "🔗 <b>إعدادات زر الرابط</b>\n\n"
         f"الحالة: <b>{'مفعل' if enabled else 'معطل'}</b>\n"
-        f"نص الزر: <b>{text}</b>\n"
-        f"الرابط: <b>{url}</b>\n"
+        f"نص الزر الافتراضي: <b>{text}</b>\n"
+        f"الرابط الافتراضي: <b>{url}</b>\n"
         f"نوع النشر: <b>{mode_label}</b>\n"
         f"وقت النشر/التكرار: <b>كل {publish_hours} ساعة</b>\n\n"
-        "ملاحظة:\n"
-        "- دائم: يظهر الزر دائماً.\n"
-        "- مجدول: يظهر حسب الوقت المحدد.\n"
-        "- يدوي: لا يظهر إلا إذا استدعيته من الكود."
+        "ومن هذا القسم تقدر أيضاً تنشئ بطاقة رابط كاملة وتحدد:\n"
+        "القناة أو المجموعة + نص الزر + الرابط + العدد + الوقت + كمية النقاط\n"
+        "ثم يظهر لك ملخص كامل قبل الإرسال."
     )
 
 
@@ -480,6 +888,61 @@ async def _get_force_join_text() -> str:
     return "\n".join(lines)
 
 
+def _build_link_post_preview_text(data: dict[str, Any]) -> str:
+    target_type = str(data.get("link_target_type") or "").strip().lower()
+    target_value = str(data.get("link_target_value") or "").strip()
+    button_text = str(data.get("link_button_text") or "").strip()
+    button_url = str(data.get("link_button_url") or "").strip()
+    count = _to_int(data.get("link_count"))
+    hours = _to_int(data.get("link_hours"))
+    points = _to_int(data.get("link_points"))
+
+    place = "قناة" if target_type == "channel" else "مجموعة"
+    pretty_target = escape(target_value)
+
+    return (
+        "🆕 <b>مراجعة بطاقة الرابط قبل الإرسال</b>\n\n"
+        f"📍 مكان الإرسال: <b>{place}</b>\n"
+        f"🆔 المعرف/اليوزر: <code>{pretty_target}</code>\n"
+        f"🔘 نص الزر: <b>{escape(button_text)}</b>\n"
+        f"🔗 الرابط: <b>{escape(button_url)}</b>\n"
+        f"🔢 العدد: <b>{_fmt_points(count)}</b>\n"
+        f"⏰ الوقت: <b>{_fmt_points(hours)}</b> ساعة\n"
+        f"🎁 كمية النقاط: <b>{_fmt_points(points)}</b> نقطة\n\n"
+        "إذا كل المعلومات صحيحة اضغط:\n"
+        "<b>تأكيد الإنشاء والإرسال</b>"
+    )
+
+
+def _build_link_post_message(data: dict[str, Any]) -> str:
+    count = _to_int(data.get("link_count"))
+    hours = _to_int(data.get("link_hours"))
+    points = _to_int(data.get("link_points"))
+
+    return (
+        "🎯 <b>بطاقة رابط جديدة</b>\n\n"
+        f"🔢 العدد: <b>{_fmt_points(count)}</b>\n"
+        f"⏰ الوقت: <b>{_fmt_points(hours)}</b> ساعة\n"
+        f"🎁 كمية النقاط: <b>{_fmt_points(points)}</b> نقطة\n\n"
+        "اضغط على الزر بالأسفل للدخول إلى الرابط."
+    )
+
+
+def _build_link_post_keyboard(data: dict[str, Any]) -> Optional[InlineKeyboardMarkup]:
+    button_text = str(data.get("link_button_text") or "").strip()
+    button_url = str(data.get("link_button_url") or "").strip()
+
+    if not button_text or not _is_valid_http_url(button_url):
+        return None
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=button_text, url=button_url)]]
+    )
+
+
+# =========================================================
+# رابط الدعم والاشتراك الإجباري
+# =========================================================
 async def build_support_link_keyboard() -> Optional[InlineKeyboardMarkup]:
     enabled = _to_int(await get_setting("support_button_enabled", 1), 1)
     if not enabled:
@@ -538,7 +1001,6 @@ async def check_force_join_for_user(bot: Bot, user_id: int) -> tuple[bool, list[
                     chat_id=f"@{_normalize_username(str(chat_ref))}",
                     user_id=user_id,
                 )
-
             status = str(getattr(member, "status", "")).lower()
             if status not in {"member", "administrator", "creator"}:
                 missing.append(dict(item))
@@ -555,19 +1017,16 @@ async def send_force_join_notice(message: Message, missing: list[dict[str, Any]]
         title = _safe_text(item.get("title"), "الانضمام")
         username = _normalize_username(str(item.get("username") or ""))
         if username:
-            rows.append([
-                InlineKeyboardButton(text=f"📌 {title}", url=f"https://t.me/{username}")
-            ])
+            rows.append([InlineKeyboardButton(text=f"📌 {title}", url=f"https://t.me/{username}")])
 
-    rows.append([
-        InlineKeyboardButton(text="✅ تحققت من الاشتراك", callback_data="admin:force_recheck_user")
-    ])
+    rows.append([InlineKeyboardButton(text="✅ تحققت من الاشتراك", callback_data="admin:force_recheck_user")])
 
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await message.answer(
         "🚫 <b>يجب عليك الاشتراك أولاً</b>\n\n"
         "للاستمرار داخل البوت، اشترك في القنوات/المجموعات التالية ثم اضغط على زر التحقق.",
         reply_markup=kb,
+        parse_mode="HTML",
     )
 
 
@@ -590,6 +1049,7 @@ async def admin_command(message: Message, state: FSMContext) -> None:
     await message.answer(
         "👑 <b>لوحة تحكم المالك</b>\n\nاختر القسم الذي تريد إدارته:",
         reply_markup=_admin_inline(),
+        parse_mode="HTML",
     )
 
 
@@ -602,7 +1062,11 @@ async def admin_from_menu(message: Message, state: FSMContext) -> None:
 async def admin_from_reply_stats(message: Message) -> None:
     if not await _admin_required(message):
         return
-    await message.answer(await _get_admin_stats_text(), reply_markup=admin_menu(message.from_user.id))
+    await message.answer(
+        await _get_admin_stats_text(),
+        reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
+    )
 
 
 @router.message(F.text == "⬅️ رجوع للقائمة الرئيسية")
@@ -613,7 +1077,7 @@ async def back_to_main_menu(message: Message, state: FSMContext) -> None:
 
 @router.message(F.text.in_(CANCEL_TEXTS))
 async def cancel_any_admin_action(message: Message, state: FSMContext) -> None:
-    if not _is_admin(message.from_user.id):
+    if not message.from_user or not _is_admin(message.from_user.id):
         return
     await state.clear()
     await message.answer("تم إلغاء العملية.", reply_markup=admin_menu(message.from_user.id))
@@ -630,6 +1094,7 @@ async def admin_open_cb(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.edit_text(
         "👑 <b>لوحة تحكم المالك</b>\n\nاختر القسم الذي تريد إدارته:",
         reply_markup=_admin_inline(),
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -656,6 +1121,7 @@ async def admin_stats_cb(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         await _get_admin_stats_text(),
         reply_markup=_back_open_kb(),
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -706,6 +1172,7 @@ async def admin_user_lookup_finish(message: Message, state: FSMContext) -> None:
     )
 
     await state.clear()
+
     username = str(_row_get(row, "username", "") or "").strip()
     username_text = f"@{escape(username)}" if username else "بدون"
 
@@ -735,7 +1202,7 @@ async def admin_user_lookup_finish(message: Message, state: FSMContext) -> None:
             f"المتأخر: <b>{_fmt_points(_row_get(active_loan, 'late_amount'))}</b>\n"
         )
 
-    await message.answer(txt, reply_markup=admin_menu(message.from_user.id))
+    await message.answer(txt, reply_markup=admin_menu(message.from_user.id), parse_mode="HTML")
 
 
 # =========================================================
@@ -746,7 +1213,10 @@ async def admin_add_points_start(callback: CallbackQuery, state: FSMContext) -> 
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_add_points_user_id)
-    await callback.message.answer("➕ أرسل ID المستخدم لإضافة النقاط.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "➕ أرسل ID المستخدم لإضافة النقاط.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -799,6 +1269,7 @@ async def admin_add_points_amount(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"✅ تم إضافة <b>{_fmt_points(amount)}</b> نقطة للمستخدم <code>{user_id}</code>.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -810,7 +1281,10 @@ async def admin_deduct_points_start(callback: CallbackQuery, state: FSMContext) 
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_deduct_points_user_id)
-    await callback.message.answer("➖ أرسل ID المستخدم لخصم النقاط.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "➖ أرسل ID المستخدم لخصم النقاط.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -873,6 +1347,7 @@ async def admin_deduct_points_amount(message: Message, state: FSMContext) -> Non
     await message.answer(
         f"✅ تم خصم <b>{_fmt_points(amount)}</b> نقطة من المستخدم <code>{user_id}</code>.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -884,7 +1359,10 @@ async def admin_hold_balance_start(callback: CallbackQuery, state: FSMContext) -
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_hold_user_id)
-    await callback.message.answer("🔒 أرسل ID المستخدم لحجز رصيد له.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "🔒 أرسل ID المستخدم لحجز رصيد له.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -929,6 +1407,7 @@ async def admin_hold_balance_amount(message: Message, state: FSMContext) -> None
     await message.answer(
         f"✅ تم ضبط الرصيد المحجوز للمستخدم <code>{user_id}</code> إلى <b>{_fmt_points(amount)}</b> نقطة.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -937,7 +1416,10 @@ async def admin_unhold_balance_start(callback: CallbackQuery, state: FSMContext)
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_unhold_user_id)
-    await callback.message.answer("🔓 أرسل ID المستخدم لفك الحجز عنه بالكامل.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "🔓 أرسل ID المستخدم لفك الحجز عنه بالكامل.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -964,6 +1446,7 @@ async def admin_unhold_balance_finish(message: Message, state: FSMContext) -> No
     await message.answer(
         f"✅ تم فك الحجز عن المستخدم <code>{user_id}</code> بالكامل.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -975,7 +1458,10 @@ async def admin_freeze_user_start(callback: CallbackQuery, state: FSMContext) ->
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_freeze_user_id)
-    await callback.message.answer("🧊 أرسل ID المستخدم لتجميده بالكامل.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "🧊 أرسل ID المستخدم لتجميده بالكامل.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -1004,6 +1490,7 @@ async def admin_freeze_user_finish(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"✅ تم تجميد كامل الرصيد للمستخدم <code>{user_id}</code> بمقدار <b>{_fmt_points(balance)}</b> نقطة.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -1012,7 +1499,10 @@ async def admin_unfreeze_user_start(callback: CallbackQuery, state: FSMContext) 
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_unfreeze_user_id)
-    await callback.message.answer("🔥 أرسل ID المستخدم لفك التجميد الكامل.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "🔥 أرسل ID المستخدم لفك التجميد الكامل.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -1039,6 +1529,7 @@ async def admin_unfreeze_user_finish(message: Message, state: FSMContext) -> Non
     await message.answer(
         f"✅ تم فك التجميد الكامل عن المستخدم <code>{user_id}</code>.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -1050,7 +1541,10 @@ async def admin_ban_user_start(callback: CallbackQuery, state: FSMContext) -> No
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_ban_user_id)
-    await callback.message.answer("⛔ أرسل ID المستخدم الذي تريد حظره.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "⛔ أرسل ID المستخدم الذي تريد حظره.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -1077,6 +1571,7 @@ async def admin_ban_user_finish(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"✅ تم حظر المستخدم <code>{user_id}</code>.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -1085,7 +1580,10 @@ async def admin_unban_user_start(callback: CallbackQuery, state: FSMContext) -> 
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_unban_user_id)
-    await callback.message.answer("✅ أرسل ID المستخدم الذي تريد إلغاء الحظر عنه.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "✅ أرسل ID المستخدم الذي تريد إلغاء الحظر عنه.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -1112,6 +1610,7 @@ async def admin_unban_user_finish(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"✅ تم إلغاء الحظر عن المستخدم <code>{user_id}</code>.",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -1169,6 +1668,7 @@ async def admin_broadcast_finish(message: Message, state: FSMContext, bot: Bot) 
         f"تم الإرسال إلى: <b>{total}</b>\n"
         f"فشل الإرسال إلى: <b>{failed}</b>",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -1180,7 +1680,10 @@ async def admin_dm_user_start(callback: CallbackQuery, state: FSMContext) -> Non
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_dm_user_id)
-    await callback.message.answer("📝 أرسل ID المستخدم الذي تريد مراسلته.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "📝 أرسل ID المستخدم الذي تريد مراسلته.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -1209,12 +1712,15 @@ async def admin_dm_user_id(message: Message, state: FSMContext) -> None:
 async def admin_dm_user_text(message: Message, state: FSMContext, bot: Bot) -> None:
     if not await _admin_required(message):
         return
+
     data = await state.get_data()
     user_id = _to_int(data.get("target_user_id"))
     text = (message.html_text or message.text or "").strip()
+
     if user_id <= 0 or not text:
         await message.answer("البيانات غير صحيحة.")
         return
+
     try:
         kb = await build_support_link_keyboard()
         await bot.send_message(user_id, text, reply_markup=kb)
@@ -1222,21 +1728,24 @@ async def admin_dm_user_text(message: Message, state: FSMContext, bot: Bot) -> N
         await message.answer(
             f"✅ تم إرسال الرسالة إلى المستخدم <code>{user_id}</code>.",
             reply_markup=admin_menu(message.from_user.id),
+            parse_mode="HTML",
         )
     except Exception as e:
-        await message.answer(f"تعذر الإرسال: {escape(str(e))}")
+        await message.answer(f"تعذر الإرسال: {escape(str(e))}", parse_mode="HTML")
 
 
 # =========================================================
-# إعدادات زر الرابط
+# إعدادات الرابط + إنشاء بطاقة رابط
 # =========================================================
 @router.callback_query(F.data == "admin:link_settings")
-async def admin_link_settings(callback: CallbackQuery) -> None:
+async def admin_link_settings(callback: CallbackQuery, state: FSMContext) -> None:
     if not await _admin_required(callback):
         return
+    await state.clear()
     await callback.message.edit_text(
         await _get_support_settings_text(),
         reply_markup=_link_settings_kb(),
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -1245,7 +1754,11 @@ async def admin_link_settings(callback: CallbackQuery) -> None:
 async def admin_link_settings_reply(message: Message) -> None:
     if not await _admin_required(message):
         return
-    await message.answer(await _get_support_settings_text(), reply_markup=admin_menu(message.from_user.id))
+    await message.answer(
+        await _get_support_settings_text(),
+        reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "admin:link_preview")
@@ -1256,8 +1769,198 @@ async def admin_link_preview(callback: CallbackQuery) -> None:
     await callback.message.answer(
         await _get_support_settings_text(),
         reply_markup=kb or _link_settings_kb(),
+        parse_mode="HTML",
     )
     await callback.answer("تم عرض المعاينة")
+
+
+@router.callback_query(F.data == "admin:link_create_post")
+async def admin_link_create_post_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _admin_required(callback):
+        return
+    await state.clear()
+    await callback.message.edit_text(
+        "🆕 <b>إنشاء بطاقة رابط جديدة</b>\n\n"
+        "أول خطوة: اختر مكان الإرسال.",
+        reply_markup=_link_target_type_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:link_target_type:"))
+async def admin_link_target_type_pick(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await _admin_required(callback):
+        return
+
+    target_type = str((callback.data or "").split(":")[-1]).strip().lower()
+    if target_type not in {"channel", "group"}:
+        await callback.answer("نوع غير صحيح", show_alert=True)
+        return
+
+    await state.update_data(link_target_type=target_type)
+    await state.set_state(AdminStates.waiting_link_target_value)
+
+    label = "القناة" if target_type == "channel" else "المجموعة"
+    await callback.message.answer(
+        f"✅ تم اختيار <b>{'قناة' if target_type == 'channel' else 'مجموعة'}</b>\n\n"
+        f"الآن أرسل يوزر أو chat_id الخاص بـ {label}.\n"
+        "أمثلة:\n"
+        "<code>@mychannel</code>\n"
+        "<code>-1001234567890</code>",
+        reply_markup=cancel_menu(callback.from_user.id),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_link_target_value)
+async def admin_link_target_value_finish(message: Message, state: FSMContext) -> None:
+    if not await _admin_required(message):
+        return
+
+    target_value = str(message.text or "").strip()
+    if len(target_value) < 2:
+        await message.answer("المعرف/اليوزر غير صحيح.")
+        return
+
+    await state.update_data(link_target_value=target_value)
+    await state.set_state(AdminStates.waiting_link_button_text)
+    await message.answer("أرسل الآن <b>نص الزر</b> الذي سيظهر داخل البطاقة.", parse_mode="HTML")
+
+
+@router.message(AdminStates.waiting_link_button_text)
+async def admin_link_button_text_finish(message: Message, state: FSMContext) -> None:
+    if not await _admin_required(message):
+        return
+
+    text = str(message.text or "").strip()
+    if len(text) < 2:
+        await message.answer("نص الزر قصير جداً.")
+        return
+
+    await state.update_data(link_button_text=text)
+    await state.set_state(AdminStates.waiting_link_button_url)
+    await message.answer(
+        "أرسل الآن <b>الرابط</b> الكامل.\n"
+        "مثال:\n"
+        "<code>https://t.me/AmeerAliam</code>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(AdminStates.waiting_link_button_url)
+async def admin_link_button_url_finish(message: Message, state: FSMContext) -> None:
+    if not await _admin_required(message):
+        return
+
+    url = str(message.text or "").strip()
+    if not _is_valid_http_url(url):
+        await message.answer("الرابط غير صحيح. لازم يبدأ بـ http:// أو https://")
+        return
+
+    await state.update_data(link_button_url=url)
+    await state.set_state(AdminStates.waiting_link_count)
+    await message.answer("أرسل الآن <b>العدد</b>.", parse_mode="HTML")
+
+
+@router.message(AdminStates.waiting_link_count)
+async def admin_link_count_finish(message: Message, state: FSMContext) -> None:
+    if not await _admin_required(message):
+        return
+
+    count = _to_int(message.text)
+    if count <= 0:
+        await message.answer("أرسل عدد صحيح أكبر من صفر.")
+        return
+
+    await state.update_data(link_count=count)
+    await state.set_state(AdminStates.waiting_link_hours)
+    await message.answer("أرسل الآن <b>الوقت</b> بالساعات. مثال: 24", parse_mode="HTML")
+
+
+@router.message(AdminStates.waiting_link_hours)
+async def admin_link_hours_finish(message: Message, state: FSMContext) -> None:
+    if not await _admin_required(message):
+        return
+
+    hours = _to_int(message.text)
+    if hours <= 0:
+        await message.answer("أرسل عدد ساعات صحيح.")
+        return
+
+    await state.update_data(link_hours=hours)
+    await state.set_state(AdminStates.waiting_link_points)
+    await message.answer("أرسل الآن <b>كمية النقاط</b>.", parse_mode="HTML")
+
+
+@router.message(AdminStates.waiting_link_points)
+async def admin_link_points_finish(message: Message, state: FSMContext) -> None:
+    if not await _admin_required(message):
+        return
+
+    points = _to_int(message.text)
+    if points <= 0:
+        await message.answer("أرسل كمية نقاط صحيحة.")
+        return
+
+    await state.update_data(link_points=points)
+    data = await state.get_data()
+
+    await message.answer(
+        _build_link_post_preview_text(data),
+        reply_markup=_link_post_confirm_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "admin:link_post_confirm")
+async def admin_link_post_confirm(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not await _admin_required(callback):
+        return
+
+    data = await state.get_data()
+    target_value = str(data.get("link_target_value") or "").strip()
+    if not target_value:
+        await callback.answer("بيانات البطاقة ناقصة", show_alert=True)
+        return
+
+    text = _build_link_post_message(data)
+    kb = _build_link_post_keyboard(data)
+
+    try:
+        if target_value.startswith("@"):
+            chat_ref: Any = target_value
+        elif str(target_value).lstrip("-").isdigit():
+            chat_ref = int(target_value)
+        else:
+            chat_ref = f"@{_normalize_username(target_value)}"
+
+        await bot.send_message(
+            chat_id=chat_ref,
+            text=text,
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+
+        await callback.message.answer(
+            "✅ <b>تم إنشاء البطاقة وإرسالها بنجاح</b>\n\n"
+            f"إلى: <code>{escape(target_value)}</code>",
+            reply_markup=admin_menu(callback.from_user.id),
+            parse_mode="HTML",
+        )
+        await state.clear()
+        await callback.answer("تم الإرسال بنجاح")
+    except Exception as e:
+        await callback.message.answer(
+            "❌ تعذر إرسال البطاقة.\n"
+            "تأكد أن البوت مضاف كأدمن في القناة أو المجموعة، وأن اليوزر/chat_id صحيح.\n\n"
+            f"الخطأ:\n<code>{escape(str(e))}</code>",
+            reply_markup=admin_menu(callback.from_user.id),
+            parse_mode="HTML",
+        )
+        await state.clear()
+        await callback.answer("فشل الإرسال", show_alert=True)
 
 
 @router.callback_query(F.data == "admin:link_set_text")
@@ -1265,7 +1968,10 @@ async def admin_link_set_text_start(callback: CallbackQuery, state: FSMContext) 
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_support_button_text)
-    await callback.message.answer("✏️ أرسل نص الزر الجديد.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "✏️ أرسل نص الزر الافتراضي الجديد.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -1281,7 +1987,7 @@ async def admin_link_set_text_finish(message: Message, state: FSMContext) -> Non
 
     await set_setting("support_button_text", text)
     await state.clear()
-    await message.answer("✅ تم تحديث نص زر الرابط.", reply_markup=admin_menu(message.from_user.id))
+    await message.answer("✅ تم تحديث نص زر الرابط الافتراضي.", reply_markup=admin_menu(message.from_user.id))
 
 
 @router.callback_query(F.data == "admin:link_set_url")
@@ -1290,7 +1996,7 @@ async def admin_link_set_url_start(callback: CallbackQuery, state: FSMContext) -
         return
     await state.set_state(AdminStates.waiting_support_button_url)
     await callback.message.answer(
-        "🔗 أرسل الرابط الكامل. مثال:\nhttps://t.me/AmeerAliam",
+        "🔗 أرسل الرابط الافتراضي الكامل. مثال:\nhttps://t.me/AmeerAliam",
         reply_markup=cancel_menu(callback.from_user.id),
     )
     await callback.answer()
@@ -1308,7 +2014,7 @@ async def admin_link_set_url_finish(message: Message, state: FSMContext) -> None
 
     await set_setting("support_button_url", url)
     await state.clear()
-    await message.answer("✅ تم تحديث رابط الزر بنجاح.", reply_markup=admin_menu(message.from_user.id))
+    await message.answer("✅ تم تحديث رابط الزر الافتراضي بنجاح.", reply_markup=admin_menu(message.from_user.id))
 
 
 @router.callback_query(F.data == "admin:link_set_publish_type")
@@ -1377,6 +2083,7 @@ async def admin_link_enable(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         await _get_support_settings_text(),
         reply_markup=_link_settings_kb(),
+        parse_mode="HTML",
     )
 
 
@@ -1389,11 +2096,12 @@ async def admin_link_disable(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         await _get_support_settings_text(),
         reply_markup=_link_settings_kb(),
+        parse_mode="HTML",
     )
 
 
 # =========================================================
-# إدارة القناة/المجموعة الإلزامية
+# إدارة الاشتراك الإجباري
 # =========================================================
 @router.callback_query(F.data == "admin:force_join")
 async def admin_force_join_menu(callback: CallbackQuery) -> None:
@@ -1402,6 +2110,7 @@ async def admin_force_join_menu(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         await _get_force_join_text(),
         reply_markup=_force_join_kb(),
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -1412,7 +2121,7 @@ async def admin_force_join_toggle_on(callback: CallbackQuery) -> None:
         return
     await set_setting("force_join_enabled", "1")
     await callback.answer("تم تفعيل الاشتراك الإجباري")
-    await callback.message.edit_text(await _get_force_join_text(), reply_markup=_force_join_kb())
+    await callback.message.edit_text(await _get_force_join_text(), reply_markup=_force_join_kb(), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "admin:force_toggle_off")
@@ -1421,7 +2130,7 @@ async def admin_force_join_toggle_off(callback: CallbackQuery) -> None:
         return
     await set_setting("force_join_enabled", "0")
     await callback.answer("تم تعطيل الاشتراك الإجباري")
-    await callback.message.edit_text(await _get_force_join_text(), reply_markup=_force_join_kb())
+    await callback.message.edit_text(await _get_force_join_text(), reply_markup=_force_join_kb(), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "admin:force_list")
@@ -1434,11 +2143,12 @@ async def admin_force_join_list(callback: CallbackQuery) -> None:
         await callback.message.edit_text(
             await _get_force_join_text(),
             reply_markup=_force_join_kb(),
+            parse_mode="HTML",
         )
         await callback.answer()
         return
 
-    await callback.message.answer(await _get_force_join_text(), reply_markup=_force_join_kb())
+    await callback.message.answer(await _get_force_join_text(), reply_markup=_force_join_kb(), parse_mode="HTML")
 
     for row in rows:
         title = _safe_text(_row_get(row, "title"), "غير معروف")
@@ -1454,6 +2164,7 @@ async def admin_force_join_list(callback: CallbackQuery) -> None:
             f"username: <b>{('@' + username) if username != '—' else '—'}</b>\n"
             f"chat_id: <code>{chat_id}</code>",
             reply_markup=_force_join_manage_item_kb(_to_int(_row_get(row, "id")), _to_int(_row_get(row, "is_enabled"))),
+            parse_mode="HTML",
         )
 
     await callback.answer()
@@ -1501,7 +2212,7 @@ async def admin_force_join_add_username(message: Message, state: FSMContext) -> 
     await state.set_state(AdminStates.waiting_force_chat_id)
     await message.answer(
         "أرسل chat_id للقناة/المجموعة.\n"
-        "مثال للقناة الخاصة أو المجموعة: -1001234567890\n"
+        "مثال: -1001234567890\n"
         "أو أرسل كلمة: skip إذا تريد تعتمد فقط على اليوزر."
     )
 
@@ -1516,9 +2227,7 @@ async def admin_force_join_add_chat_id(message: Message, state: FSMContext) -> N
 
     await state.update_data(force_chat_id=chat_id)
     await state.set_state(AdminStates.waiting_force_chat_type)
-    await message.answer(
-        "أرسل النوع:\nchannel = قناة\ngroup = مجموعة"
-    )
+    await message.answer("أرسل النوع:\nchannel = قناة\ngroup = مجموعة")
 
 
 @router.message(AdminStates.waiting_force_chat_type)
@@ -1559,10 +2268,14 @@ async def admin_force_switch_item(callback: CallbackQuery) -> None:
     if not await _admin_required(callback):
         return
 
+    parts = _parse_callback_tail(callback.data or "", 4)
+    if not parts:
+        await callback.answer("بيانات غير صحيحة", show_alert=True)
+        return
+
     try:
-        _, _, item_id, value = callback.data.split(":", 3)
-        item_id = _to_int(item_id)
-        value = _to_int(value)
+        item_id = _to_int(parts[2])
+        value = _to_int(parts[3])
     except Exception:
         await callback.answer("بيانات غير صحيحة", show_alert=True)
         return
@@ -1586,6 +2299,7 @@ async def admin_force_switch_item(callback: CallbackQuery) -> None:
         f"username: <b>{('@' + username) if username != '—' else '—'}</b>\n"
         f"chat_id: <code>{chat_id}</code>",
         reply_markup=_force_join_manage_item_kb(item_id, _to_int(_row_get(row, "is_enabled"))),
+        parse_mode="HTML",
     )
     await callback.answer("تم التحديث")
 
@@ -1596,14 +2310,14 @@ async def admin_force_delete_item(callback: CallbackQuery) -> None:
         return
 
     try:
-        item_id = _to_int(callback.data.split(":", 2)[2])
+        item_id = _to_int((callback.data or "").split(":", 2)[2])
     except Exception:
         await callback.answer("بيانات غير صحيحة", show_alert=True)
         return
 
     await delete_force_join_chat(item_id)
     await callback.answer("تم الحذف")
-    await callback.message.edit_text(await _get_force_join_text(), reply_markup=_force_join_kb())
+    await callback.message.edit_text(await _get_force_join_text(), reply_markup=_force_join_kb(), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "admin:force_recheck_user")
@@ -1638,6 +2352,7 @@ async def admin_withdraws_menu(callback: CallbackQuery) -> None:
         await callback.message.edit_text(
             "📤 <b>طلبات السحب</b>\n\nلا توجد طلبات سحب معلقة حالياً.",
             reply_markup=_back_open_kb(),
+            parse_mode="HTML",
         )
         await callback.answer()
         return
@@ -1645,6 +2360,7 @@ async def admin_withdraws_menu(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         f"📤 <b>طلبات السحب المعلقة</b>\n\nالعدد الحالي: <b>{len(rows)}</b>",
         reply_markup=_back_open_kb(),
+        parse_mode="HTML",
     )
 
     for row in rows:
@@ -1658,6 +2374,7 @@ async def admin_withdraws_menu(callback: CallbackQuery) -> None:
             f"الحالة: <b>{_safe_text(_row_get(row, 'status'))}</b>\n"
             f"الوقت: <b>{_safe_text(_row_get(row, 'created_at'))}</b>",
             reply_markup=_withdraw_item_kb(_to_int(_row_get(row, "id"))),
+            parse_mode="HTML",
         )
     await callback.answer()
 
@@ -1677,7 +2394,7 @@ async def admin_withdraws_menu_reply(message: Message) -> None:
 async def admin_withdraw_paid(callback: CallbackQuery) -> None:
     if not await _admin_required(callback):
         return
-    order_id = _to_int(callback.data.split(":")[2])
+    order_id = _to_int((callback.data or "").split(":")[2])
     ok = await mark_withdraw_paid(order_id, admin_note=f"تم القبول من المالك {callback.from_user.id}")
     await callback.answer("تم قبول الطلب" if ok else "تعذر قبول الطلب", show_alert=not ok)
     await admin_withdraws_menu(callback)
@@ -1687,7 +2404,7 @@ async def admin_withdraw_paid(callback: CallbackQuery) -> None:
 async def admin_withdraw_fail_start(callback: CallbackQuery, state: FSMContext) -> None:
     if not await _admin_required(callback):
         return
-    order_id = _to_int(callback.data.split(":")[2])
+    order_id = _to_int((callback.data or "").split(":")[2])
     await state.update_data(reject_withdraw_id=order_id)
     await state.set_state(AdminStates.waiting_withdraw_reject_note)
     await callback.message.answer("أرسل سبب رفض طلب السحب.")
@@ -1717,13 +2434,12 @@ async def admin_payments_menu(callback: CallbackQuery) -> None:
     if not await _admin_required(callback):
         return
 
-    rows = await fetch_all(
-        "SELECT * FROM payment_orders WHERE status = 'pending' ORDER BY id DESC"
-    )
+    rows = await fetch_all("SELECT * FROM payment_orders WHERE status = 'pending' ORDER BY id DESC")
     if not rows:
         await callback.message.edit_text(
             "💳 <b>طلبات شراء النقاط</b>\n\nلا توجد طلبات شراء معلقة حالياً.",
             reply_markup=_back_open_kb(),
+            parse_mode="HTML",
         )
         await callback.answer()
         return
@@ -1731,6 +2447,7 @@ async def admin_payments_menu(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         f"💳 <b>طلبات شراء النقاط المعلقة</b>\n\nالعدد الحالي: <b>{len(rows)}</b>",
         reply_markup=_back_open_kb(),
+        parse_mode="HTML",
     )
 
     for row in rows:
@@ -1747,6 +2464,7 @@ async def admin_payments_menu(callback: CallbackQuery) -> None:
             f"proof_file_id: <b>{_safe_text(_row_get(row, 'proof_file_id'))}</b>\n"
             f"الوقت: <b>{_safe_text(_row_get(row, 'created_at'))}</b>",
             reply_markup=_payment_item_kb(_to_int(_row_get(row, "id"))),
+            parse_mode="HTML",
         )
     await callback.answer()
 
@@ -1764,7 +2482,7 @@ async def admin_payments_menu_reply(message: Message) -> None:
 async def admin_payment_paid(callback: CallbackQuery) -> None:
     if not await _admin_required(callback):
         return
-    payment_id = _to_int(callback.data.split(":")[2])
+    payment_id = _to_int((callback.data or "").split(":")[2])
     ok = await mark_payment_order_paid(payment_id, raw_callback=f"قبول من المالك {callback.from_user.id}")
     await callback.answer("تم قبول الطلب" if ok else "تعذر قبول الطلب", show_alert=not ok)
     await admin_payments_menu(callback)
@@ -1774,7 +2492,7 @@ async def admin_payment_paid(callback: CallbackQuery) -> None:
 async def admin_payment_fail_start(callback: CallbackQuery, state: FSMContext) -> None:
     if not await _admin_required(callback):
         return
-    payment_id = _to_int(callback.data.split(":")[2])
+    payment_id = _to_int((callback.data or "").split(":")[2])
     await state.update_data(reject_payment_id=payment_id)
     await state.set_state(AdminStates.waiting_payment_reject_note)
     await callback.message.answer("أرسل سبب رفض طلب الشراء.")
@@ -1809,6 +2527,7 @@ async def admin_loans_menu(callback: CallbackQuery) -> None:
         await callback.message.edit_text(
             "💳 <b>طلبات القروض</b>\n\nلا توجد طلبات قروض معلقة حالياً.",
             reply_markup=_back_open_kb(),
+            parse_mode="HTML",
         )
         await callback.answer()
         return
@@ -1816,6 +2535,7 @@ async def admin_loans_menu(callback: CallbackQuery) -> None:
     await callback.message.edit_text(
         f"💳 <b>طلبات القروض المعلقة</b>\n\nالعدد الحالي: <b>{len(rows)}</b>",
         reply_markup=_back_open_kb(),
+        parse_mode="HTML",
     )
 
     for row in rows:
@@ -1833,6 +2553,7 @@ async def admin_loans_menu(callback: CallbackQuery) -> None:
             f"القسط الشهري: <b>{_fmt_points(_row_get(row, 'monthly_installment'))}</b>\n"
             f"الوقت: <b>{_safe_text(_row_get(row, 'requested_at'))}</b>",
             reply_markup=_loan_item_kb(_to_int(_row_get(row, "id"))),
+            parse_mode="HTML",
         )
     await callback.answer()
 
@@ -1849,7 +2570,7 @@ async def admin_loans_menu_reply(message: Message) -> None:
 async def admin_loan_approve(callback: CallbackQuery) -> None:
     if not await _admin_required(callback):
         return
-    loan_id = _to_int(callback.data.split(":")[2])
+    loan_id = _to_int((callback.data or "").split(":")[2])
     ok, msg = await approve_loan_request(
         loan_id=loan_id,
         admin_id=callback.from_user.id,
@@ -1863,7 +2584,7 @@ async def admin_loan_approve(callback: CallbackQuery) -> None:
 async def admin_loan_reject_start(callback: CallbackQuery, state: FSMContext) -> None:
     if not await _admin_required(callback):
         return
-    loan_id = _to_int(callback.data.split(":")[2])
+    loan_id = _to_int((callback.data or "").split(":")[2])
     await state.update_data(reject_loan_id=loan_id)
     await state.set_state(AdminStates.waiting_loan_reject_note)
     await callback.message.answer("أرسل سبب رفض القرض.")
@@ -1927,7 +2648,7 @@ async def admin_invest_menu(callback: CallbackQuery) -> None:
                 f" | رصيد: <b>{_fmt_points(_row_get(row, 'balance'))}</b>"
             )
 
-    await callback.message.edit_text(txt, reply_markup=_back_open_kb())
+    await callback.message.edit_text(txt, reply_markup=_back_open_kb(), parse_mode="HTML")
     await callback.answer()
 
 
@@ -1984,6 +2705,7 @@ async def admin_general_settings(callback: CallbackQuery) -> None:
                 [InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:open")],
             ]
         ),
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -2001,7 +2723,10 @@ async def admin_setting_edit_start(callback: CallbackQuery, state: FSMContext) -
     if not await _admin_required(callback):
         return
     await state.set_state(AdminStates.waiting_setting_key)
-    await callback.message.answer("أرسل اسم المفتاح الذي تريد تعديله.", reply_markup=cancel_menu(callback.from_user.id))
+    await callback.message.answer(
+        "أرسل اسم المفتاح الذي تريد تعديله.",
+        reply_markup=cancel_menu(callback.from_user.id),
+    )
     await callback.answer()
 
 
@@ -2009,17 +2734,20 @@ async def admin_setting_edit_start(callback: CallbackQuery, state: FSMContext) -
 async def admin_setting_key(message: Message, state: FSMContext) -> None:
     if not await _admin_required(message):
         return
+
     key = str(message.text or "").strip()
     if len(key) < 2:
         await message.answer("اسم المفتاح قصير جداً.")
         return
+
     current = await get_setting(key, "غير موجود")
     await state.update_data(setting_key=key)
     await state.set_state(AdminStates.waiting_setting_value)
     await message.answer(
         f"القيمة الحالية للمفتاح <b>{escape(key)}</b> هي:\n"
         f"<b>{escape(str(current))}</b>\n\n"
-        "الآن أرسل القيمة الجديدة."
+        "الآن أرسل القيمة الجديدة.",
+        parse_mode="HTML",
     )
 
 
@@ -2027,17 +2755,21 @@ async def admin_setting_key(message: Message, state: FSMContext) -> None:
 async def admin_setting_value(message: Message, state: FSMContext) -> None:
     if not await _admin_required(message):
         return
+
     data = await state.get_data()
     key = str(data.get("setting_key") or "").strip()
     value = str(message.text or "").strip()
+
     if not key:
         await message.answer("تعذر تحديد المفتاح.")
         return
+
     await set_setting(key, value)
     await state.clear()
     await message.answer(
         f"✅ تم تحديث الإعداد <b>{escape(key)}</b> إلى:\n<b>{escape(value)}</b>",
         reply_markup=admin_menu(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
@@ -2053,6 +2785,7 @@ async def admin_kyc_menu(callback: CallbackQuery) -> None:
         await callback.message.edit_text(
             "🪪 <b>طلبات التوثيق</b>\n\nهذا الجدول غير موجود حالياً في قاعدة البيانات.",
             reply_markup=_back_open_kb(),
+            parse_mode="HTML",
         )
         await callback.answer()
         return
@@ -2090,11 +2823,11 @@ async def admin_kyc_menu(callback: CallbackQuery) -> None:
 
     if not rows:
         txt += "\nلا توجد طلبات حالياً."
-        await callback.message.edit_text(txt, reply_markup=_back_open_kb())
+        await callback.message.edit_text(txt, reply_markup=_back_open_kb(), parse_mode="HTML")
         await callback.answer()
         return
 
-    await callback.message.edit_text(txt, reply_markup=_back_open_kb())
+    await callback.message.edit_text(txt, reply_markup=_back_open_kb(), parse_mode="HTML")
 
     for row in rows:
         request_id = _to_int(_row_get(row, "id"))
@@ -2124,6 +2857,7 @@ async def admin_kyc_menu(callback: CallbackQuery) -> None:
         await callback.message.answer(
             text,
             reply_markup=_kyc_item_kb(request_id),
+            parse_mode="HTML",
         )
 
     await callback.answer()
@@ -2136,10 +2870,12 @@ async def admin_kyc_menu(callback: CallbackQuery) -> None:
 async def admin_market_menu(callback: CallbackQuery) -> None:
     if not await _admin_required(callback):
         return
+
     if not await _table_exists("market_orders"):
         await callback.message.edit_text(
             "📊 <b>إدارة سوق النقاط</b>\n\nهذا الجدول غير موجود حالياً في قاعدة البيانات.",
             reply_markup=_back_open_kb(),
+            parse_mode="HTML",
         )
         await callback.answer()
         return
@@ -2147,11 +2883,13 @@ async def admin_market_menu(callback: CallbackQuery) -> None:
     total_orders = await fetch_one("SELECT COUNT(*) AS c FROM market_orders")
     open_orders = await fetch_one("SELECT COUNT(*) AS c FROM market_orders WHERE status IN ('open','pending')")
     completed = await fetch_one("SELECT COUNT(*) AS c FROM market_orders WHERE status='done'")
+
     txt = (
         "📊 <b>إدارة سوق النقاط</b>\n\n"
         f"إجمالي العروض: <b>{_fmt_points(_row_get(total_orders, 'c'))}</b>\n"
         f"العروض المفتوحة: <b>{_fmt_points(_row_get(open_orders, 'c'))}</b>\n"
         f"العروض المكتملة: <b>{_fmt_points(_row_get(completed, 'c'))}</b>\n"
     )
-    await callback.message.edit_text(txt, reply_markup=_back_open_kb())
+
+    await callback.message.edit_text(txt, reply_markup=_back_open_kb(), parse_mode="HTML")
     await callback.answer()

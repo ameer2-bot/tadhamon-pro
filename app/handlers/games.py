@@ -8,7 +8,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 
 from app.keyboards import games_menu, main_menu
 from app.services.db import (
@@ -30,9 +30,11 @@ CANCEL_TEXTS = {"إلغاء", "الغاء", "❌ إلغاء", "❌ إلغاء ا
 
 GAMES_MENU_TEXTS = {"🎮 الألعاب", "/games", "الألعاب"}
 COIN_TEXTS = {"🪙 عملة الحظ", "عملة الحظ", "🪙 لعبة عملة الحظ"}
-DICE_TEXTS = {"🎲 النرد", "لعبة النرد", "🎲 لعبة النرد"}
+DICE_TEXTS = {"🎲 النرد", "لعبة النرد", "🎲 لعبة النرد", "🎲 رمية النرد"}
 BOX_TEXTS = {"🎁 صندوق الحظ", "صندوق الحظ", "🎁 صندوق الحظ اليومي"}
+NUMBER_TEXTS = {"🎯 الرقم الذكي", "الرقم الذكي", "🎯 لعبة الرقم الذكي"}
 LOG_TEXTS = {"📜 سجل الألعاب", "سجل الألعاب"}
+SMART_TEXTS = {"🔥 التوصية الذكية", "التوصية الذكية", "🎯 اللعبة المقترحة"}
 
 CHOICE_HEADS = {"وجه", "صورة", "هيد", "head", "heads"}
 CHOICE_TAILS = {"كتابة", "ذيل", "تيل", "tail", "tails"}
@@ -42,6 +44,7 @@ VIP_LEVELS = [
     (10_000, "🥈 Silver"),
     (50_000, "🥇 Gold"),
     (150_000, "💎 VIP"),
+    (400_000, "👑 Elite"),
 ]
 
 VIP_BOX_BONUS = {
@@ -49,6 +52,7 @@ VIP_BOX_BONUS = {
     "🥈 Silver": 25,
     "🥇 Gold": 75,
     "💎 VIP": 150,
+    "👑 Elite": 250,
 }
 
 
@@ -61,6 +65,11 @@ class DiceGameStates(StatesGroup):
     waiting_amount = State()
 
 
+class NumberGameStates(StatesGroup):
+    waiting_amount = State()
+    waiting_number = State()
+
+
 def _is_admin(user_id: int) -> bool:
     try:
         return int(user_id) == int(ADMIN_ID)
@@ -70,7 +79,9 @@ def _is_admin(user_id: int) -> bool:
 
 def _to_int(value, default: int = 0) -> int:
     try:
-        return int(value or 0)
+        if isinstance(value, str):
+            value = value.replace(",", "").replace(" ", "")
+        return int(float(value or 0))
     except Exception:
         return default
 
@@ -129,6 +140,15 @@ def _normalize_coin_choice(text: str) -> str | None:
     return None
 
 
+def _parse_number_choice(text: str) -> int | None:
+    value = _parse_amount(text)
+    if value is None:
+        return None
+    if 1 <= value <= 5:
+        return value
+    return None
+
+
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -147,13 +167,16 @@ async def _get_game_settings() -> dict:
         "coin_enabled": _to_int(await get_setting("coin_enabled", 1), 1),
         "dice_enabled": _to_int(await get_setting("dice_enabled", 1), 1),
         "box_enabled": _to_int(await get_setting("box_enabled", 1), 1),
+        "number_enabled": _to_int(await get_setting("number_enabled", 1), 1),
         "min_bet": _to_int(await get_setting("min_bet", 100), 100),
         "max_bet": _to_int(await get_setting("max_bet", 100000), 100000),
         "coin_multiplier": _to_float(await get_setting("coin_multiplier", 1.9), 1.9),
         "dice_multiplier": _to_float(await get_setting("dice_multiplier", 2.0), 2.0),
+        "number_multiplier": _to_float(await get_setting("number_multiplier", 4.0), 4.0),
+        "number_near_refund_ratio": _to_float(await get_setting("number_near_refund_ratio", 0.5), 0.5),
         "box_min_reward": _to_int(await get_setting("box_min_reward", 50), 50),
         "box_max_reward": _to_int(await get_setting("box_max_reward", 500), 500),
-        "games_daily_limit": _to_int(await get_setting("games_daily_limit", 200000), 200000),
+        "games_daily_limit": _to_int(await get_setting("games_daily_limit", 1000000000), 1000000000),
     }
 
 
@@ -237,7 +260,7 @@ async def _mark_box_claimed(user_id: int):
     )
 
 
-async def _get_recent_game_logs(user_id: int, limit: int = 7):
+async def _get_recent_game_logs(user_id: int, limit: int = 10):
     await _ensure_games_tables()
     return await fetch_all(
         """
@@ -286,8 +309,41 @@ def _build_vip_section(total_profit: int) -> str:
     return (
         "👑 <b>مستوى اللاعب</b>\n"
         f"• مستواك الحالي: <b>{vip}</b>\n"
-        f"• إجمالي أرباحك المسجلة من الألعاب: <b>{_fmt_points(total_profit)}</b> نقطة\n"
+        f"• إجمالي أرباحك الصافية من الألعاب: <b>{_fmt_points(total_profit)}</b> نقطة\n"
         f"• {_get_next_vip_text(total_profit)}"
+    )
+
+
+def _build_smart_recommendation(balance: int, total_profit: int) -> str:
+    if balance < 500:
+        return (
+            "🔥 <b>التوصية الذكية</b>\n\n"
+            "• الأفضل لك الآن: <b>🎁 صندوق الحظ اليومي</b>\n"
+            "• لأن رصيدك منخفض حالياً وتحتاج بداية آمنة.\n"
+            "• بعدها جرّب <b>🪙 عملة الحظ</b> برهان صغير."
+        )
+
+    if balance < 5_000:
+        return (
+            "🔥 <b>التوصية الذكية</b>\n\n"
+            "• الأفضل لك الآن: <b>🪙 عملة الحظ</b>\n"
+            "• ابدأ بمبالغ صغيرة وراقب سجل نتائجك.\n"
+            "• بعدها وسّع على <b>🎯 الرقم الذكي</b> إذا صار عندك رصيد أعلى."
+        )
+
+    if total_profit >= 50_000:
+        return (
+            "🔥 <b>التوصية الذكية</b>\n\n"
+            "• بما أنك لاعب قوي، أفضل خيار لك الآن: <b>🎯 الرقم الذكي</b>\n"
+            "• لأنه يمنحك عائد أعلى عند الإصابة الدقيقة.\n"
+            "• واحتفظ بـ <b>🎁 صندوق الحظ</b> يومياً كمكافأة ثابتة."
+        )
+
+    return (
+        "🔥 <b>التوصية الذكية</b>\n\n"
+        "• الأفضل لك الآن: <b>🎲 لعبة النرد</b>\n"
+        "• لأنها متوازنة بين المخاطرة والعائد.\n"
+        "• ثم جرّب <b>🎯 الرقم الذكي</b> إذا تحب فرصة الربح الأعلى."
     )
 
 
@@ -299,10 +355,12 @@ def _build_games_intro(full_name: str, balance: int, total_profit: int) -> str:
         f"💳 <b>رصيدك الحالي:</b> {_fmt_points(balance)} نقطة\n\n"
         f"{_build_vip_section(total_profit)}\n\n"
         "🎯 <b>الألعاب المتاحة</b>\n"
-        "• <b>🪙 لعبة عملة الحظ</b>\n"
+        "• <b>🪙 عملة الحظ</b>\n"
         "• <b>🎲 لعبة النرد</b>\n"
+        "• <b>🎯 الرقم الذكي</b>\n"
         "• <b>🎁 صندوق الحظ اليومي</b>\n"
         "• <b>📜 سجل الألعاب</b>\n\n"
+        f"{_build_smart_recommendation(balance, total_profit)}\n\n"
         "اختر لعبتك من الأزرار بالأسفل."
     )
 
@@ -316,6 +374,18 @@ def _build_coin_intro(balance: int, min_bet: int, max_bet: int, multiplier: floa
         f"📌 الحد الأعلى للرهان: <b>{_fmt_points(max_bet)}</b> نقطة\n"
         f"💰 مضاعف الربح: <b>{multiplier:.2f}x</b>\n\n"
         "✍️ أرسل الآن <b>مبلغ الرهان</b> بالنقاط."
+    )
+
+
+def _coin_choice_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="وجه"), KeyboardButton(text="كتابة")],
+            [KeyboardButton(text="❌ إلغاء العملية"), KeyboardButton(text="⬅️ رجوع للقائمة الرئيسية")],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=False,
+        input_field_placeholder="اختر وجه أو كتابة",
     )
 
 
@@ -338,6 +408,28 @@ def _build_dice_intro(balance: int, min_bet: int, max_bet: int, multiplier: floa
         f"📌 الحد الأعلى للرهان: <b>{_fmt_points(max_bet)}</b> نقطة\n"
         f"💰 مضاعف الربح عند الفوز: <b>{multiplier:.2f}x</b>\n\n"
         "✍️ أرسل الآن <b>مبلغ الرهان</b> بالنقاط."
+    )
+
+
+def _build_number_intro(balance: int, min_bet: int, max_bet: int, multiplier: float) -> str:
+    return (
+        "🎯 <b>لعبة الرقم الذكي</b>\n\n"
+        "اختر رقماً من <b>1 إلى 5</b>.\n"
+        "إذا طابق الرقم الناتج تربح ربحاً قوياً.\n"
+        "وإذا كان قريباً بفارق رقم واحد تسترجع جزءاً من رهانك.\n\n"
+        f"💳 رصيدك الحالي: <b>{_fmt_points(balance)}</b> نقطة\n"
+        f"📌 الحد الأدنى للرهان: <b>{_fmt_points(min_bet)}</b> نقطة\n"
+        f"📌 الحد الأعلى للرهان: <b>{_fmt_points(max_bet)}</b> نقطة\n"
+        f"💰 مضاعف الربح عند الإصابة الدقيقة: <b>{multiplier:.2f}x</b>\n\n"
+        "✍️ أرسل الآن <b>مبلغ الرهان</b> بالنقاط."
+    )
+
+
+def _build_number_choice_text(amount: int) -> str:
+    return (
+        "🎯 <b>اختيار الرقم</b>\n\n"
+        f"• مبلغ الرهان: <b>{_fmt_points(amount)}</b> نقطة\n\n"
+        "أرسل الآن رقمك من <b>1</b> إلى <b>5</b>."
     )
 
 
@@ -410,6 +502,25 @@ def _build_dice_result_text(
     )
 
 
+def _build_number_result_text(
+    amount: int,
+    user_number: int,
+    actual_number: int,
+    reward: int,
+    status: str,
+    balance_after: int,
+) -> str:
+    return (
+        "🎯 <b>نتيجة الرقم الذكي</b>\n\n"
+        f"• مبلغ الرهان: <b>{_fmt_points(amount)}</b> نقطة\n"
+        f"• رقمك المختار: <b>{user_number}</b>\n"
+        f"• الرقم الناتج: <b>{actual_number}</b>\n"
+        f"• النتيجة: <b>{status}</b>\n"
+        f"• الجائزة/الإرجاع: <b>{_fmt_points(reward)}</b> نقطة\n"
+        f"💳 رصيدك بعد اللعبة: <b>{_fmt_points(balance_after)}</b> نقطة"
+    )
+
+
 def _build_box_claimed_text() -> str:
     return (
         "⏳ <b>صندوق الحظ اليومي</b>\n\n"
@@ -440,9 +551,11 @@ def _build_logs_text(rows) -> str:
         "coin": "عملة الحظ",
         "dice": "النرد",
         "box": "صندوق الحظ",
+        "number": "الرقم الذكي",
         "عملة الحظ": "عملة الحظ",
         "النرد": "النرد",
         "صندوق الحظ": "صندوق الحظ",
+        "الرقم الذكي": "الرقم الذكي",
     }
 
     parts = ["📜 <b>آخر نتائجك في الألعاب</b>"]
@@ -477,6 +590,38 @@ async def _get_user_games_profit(user_id: int) -> int:
         (user_id,),
     )
     return _to_int(_safe_get(row, "p", 0))
+
+
+async def _notify_admin_game(
+    bot,
+    user_id: int,
+    full_name: str,
+    username: str | None,
+    game_name: str,
+    amount: int,
+    reward: int,
+    result: str,
+    balance_after: int,
+):
+    try:
+        uname = f"@{username}" if username else "بدون"
+        await bot.send_message(
+            ADMIN_ID,
+            (
+                "🎮 <b>نتيجة لعبة جديدة</b>\n\n"
+                f"• المستخدم: <b>{escape(full_name)}</b>\n"
+                f"• اليوزر: <b>{escape(uname)}</b>\n"
+                f"• ID: <code>{user_id}</code>\n"
+                f"• اللعبة: <b>{escape(game_name)}</b>\n"
+                f"• الرهان: <b>{_fmt_points(amount)}</b>\n"
+                f"• العائد: <b>{_fmt_points(reward)}</b>\n"
+                f"• النتيجة: <b>{escape(result)}</b>\n"
+                f"• الرصيد بعد اللعبة: <b>{_fmt_points(balance_after)}</b>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
 
 
 @router.message(lambda message: (message.text or "").strip() in BACK_TEXTS)
@@ -514,6 +659,27 @@ async def games_menu_handler(message: Message, state: FSMContext):
 
     await message.answer(
         _build_games_intro(full_name, balance, total_profit),
+        reply_markup=games_menu(is_admin=is_admin),
+        parse_mode="HTML",
+    )
+
+
+@router.message(lambda message: (message.text or "").strip() in SMART_TEXTS)
+async def smart_recommendation_handler(message: Message):
+    if not message.from_user:
+        return
+
+    user = await get_user(message.from_user.id)
+    if not user:
+        await message.answer("❌ لم يتم العثور على حسابك. اكتب /start أولاً.")
+        return
+
+    balance = _to_int(_safe_get(user, "balance", 0))
+    total_profit = await _get_user_games_profit(message.from_user.id)
+    is_admin = _is_admin(message.from_user.id)
+
+    await message.answer(
+        _build_smart_recommendation(balance, total_profit),
         reply_markup=games_menu(is_admin=is_admin),
         parse_mode="HTML",
     )
@@ -590,7 +756,11 @@ async def coin_game_amount_handler(message: Message, state: FSMContext):
     await state.update_data(amount=amount)
     await state.set_state(CoinGameStates.waiting_choice)
 
-    await message.answer(_build_coin_choice_text(amount), parse_mode="HTML")
+    await message.answer(
+        _build_coin_choice_text(amount),
+        parse_mode="HTML",
+        reply_markup=_coin_choice_kb(),
+    )
 
 
 @router.message(CoinGameStates.waiting_choice)
@@ -633,7 +803,7 @@ async def coin_game_choice_handler(message: Message, state: FSMContext):
     actual_choice = random.choice(["heads", "tails"])
     won = choice == actual_choice
 
-    ok = await deduct_balance(
+    ok, err_msg, _new_balance = await deduct_balance(
         user_id,
         amount,
         tx_type="game_coin_bet",
@@ -669,6 +839,18 @@ async def coin_game_choice_handler(message: Message, state: FSMContext):
         reward=reward,
         result=result,
         details=f"user_choice={choice}, actual_choice={actual_choice}",
+    )
+
+    await _notify_admin_game(
+        bot=message.bot,
+        user_id=user_id,
+        full_name=str(message.from_user.full_name or "مستخدم"),
+        username=message.from_user.username,
+        game_name="عملة الحظ",
+        amount=amount,
+        reward=reward,
+        result=result,
+        balance_after=balance_after,
     )
 
     await state.clear()
@@ -763,7 +945,7 @@ async def dice_game_amount_handler(message: Message, state: FSMContext):
     user_roll = random.randint(1, 6)
     bot_roll = random.randint(1, 6)
 
-    ok = await deduct_balance(
+    ok, err_msg, _new_balance = await deduct_balance(
         user_id,
         amount,
         tx_type="game_dice_bet",
@@ -816,12 +998,216 @@ async def dice_game_amount_handler(message: Message, state: FSMContext):
         details=f"user_roll={user_roll}, bot_roll={bot_roll}",
     )
 
+    await _notify_admin_game(
+        bot=message.bot,
+        user_id=user_id,
+        full_name=str(message.from_user.full_name or "مستخدم"),
+        username=message.from_user.username,
+        game_name="النرد",
+        amount=amount,
+        reward=reward,
+        result=result,
+        balance_after=balance_after,
+    )
+
     await state.clear()
     await message.answer(
         _build_dice_result_text(
             amount=amount,
             user_roll=user_roll,
             bot_roll=bot_roll,
+            reward=reward,
+            status=status,
+            balance_after=balance_after,
+        ),
+        reply_markup=games_menu(is_admin=is_admin),
+        parse_mode="HTML",
+    )
+
+
+@router.message(lambda message: (message.text or "").strip() in NUMBER_TEXTS)
+async def number_game_entry_handler(message: Message, state: FSMContext):
+    if not message.from_user:
+        return
+
+    s = await _get_game_settings()
+    if not s["games_enabled"] or not s["number_enabled"]:
+        await message.answer("⛔ لعبة الرقم الذكي متوقفة حالياً من الإدارة.")
+        return
+
+    user = await get_user(message.from_user.id)
+    if not user:
+        await message.answer("❌ لم يتم العثور على حسابك. اكتب /start أولاً.")
+        return
+
+    await state.clear()
+    await state.set_state(NumberGameStates.waiting_amount)
+
+    balance = _to_int(_safe_get(user, "balance", 0))
+    await message.answer(
+        _build_number_intro(balance, s["min_bet"], s["max_bet"], s["number_multiplier"]),
+        parse_mode="HTML",
+    )
+
+
+@router.message(NumberGameStates.waiting_amount)
+async def number_game_amount_handler(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    is_admin = _is_admin(message.from_user.id) if message.from_user else False
+
+    if _is_back_text(text):
+        await state.clear()
+        await message.answer("⬅️ رجعت إلى القائمة الرئيسية.", reply_markup=main_menu(is_admin=is_admin))
+        return
+
+    if _is_cancel_text(text):
+        await state.clear()
+        await message.answer("✅ تم إلغاء لعبة الرقم الذكي.", reply_markup=games_menu(is_admin=is_admin))
+        return
+
+    s = await _get_game_settings()
+    amount = _parse_amount(text)
+
+    if amount is None:
+        await message.answer("❌ أرسل مبلغ الرهان بالأرقام فقط.")
+        return
+
+    if amount < s["min_bet"] or amount > s["max_bet"]:
+        await message.answer(
+            f"❌ يجب أن يكون مبلغ الرهان بين <b>{_fmt_points(s['min_bet'])}</b> و<b>{_fmt_points(s['max_bet'])}</b> نقطة.",
+            parse_mode="HTML",
+        )
+        return
+
+    user = await get_user(message.from_user.id)
+    balance = _to_int(_safe_get(user, "balance", 0))
+    if balance < amount:
+        await message.answer(_build_balance_error(balance, amount), parse_mode="HTML")
+        return
+
+    today_total = await _get_today_total_bets(message.from_user.id)
+    if today_total + amount > s["games_daily_limit"]:
+        await message.answer(
+            _build_daily_limit_error(today_total, s["games_daily_limit"], amount),
+            parse_mode="HTML",
+        )
+        return
+
+    await state.update_data(amount=amount)
+    await state.set_state(NumberGameStates.waiting_number)
+    await message.answer(_build_number_choice_text(amount), parse_mode="HTML")
+
+
+@router.message(NumberGameStates.waiting_number)
+async def number_game_choice_handler(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    is_admin = _is_admin(message.from_user.id) if message.from_user else False
+
+    if _is_back_text(text):
+        await state.clear()
+        await message.answer("⬅️ رجعت إلى القائمة الرئيسية.", reply_markup=main_menu(is_admin=is_admin))
+        return
+
+    if _is_cancel_text(text):
+        await state.clear()
+        await message.answer("✅ تم إلغاء لعبة الرقم الذكي.", reply_markup=games_menu(is_admin=is_admin))
+        return
+
+    user_number = _parse_number_choice(text)
+    if user_number is None:
+        await message.answer("❌ اختر رقماً صحيحاً من <b>1</b> إلى <b>5</b> فقط.", parse_mode="HTML")
+        return
+
+    data = await state.get_data()
+    amount = _to_int(data.get("amount", 0))
+    user_id = message.from_user.id
+    s = await _get_game_settings()
+
+    user = await get_user(user_id)
+    if not user:
+        await state.clear()
+        await message.answer("❌ لم يتم العثور على حسابك. اكتب /start أولاً.")
+        return
+
+    balance_before = _to_int(_safe_get(user, "balance", 0))
+    if balance_before < amount:
+        await state.clear()
+        await message.answer(_build_balance_error(balance_before, amount), parse_mode="HTML")
+        return
+
+    actual_number = random.randint(1, 5)
+
+    ok, err_msg, _new_balance = await deduct_balance(
+        user_id,
+        amount,
+        tx_type="game_number_bet",
+        note="رهان لعبة الرقم الذكي",
+        ref_type="game",
+        ref_id=user_id,
+    )
+    if not ok:
+        await state.clear()
+        await message.answer(_build_balance_error(balance_before, amount), parse_mode="HTML")
+        return
+
+    reward = 0
+    status = "خسارة"
+    result = "خسارة"
+
+    if user_number == actual_number:
+        reward = int(round(amount * s["number_multiplier"]))
+        status = "إصابة دقيقة"
+        result = "فوز"
+        await add_balance(
+            user_id,
+            reward,
+            tx_type="game_number_win",
+            note="ربح لعبة الرقم الذكي",
+            ref_type="game",
+            ref_id=user_id,
+        )
+    elif abs(user_number - actual_number) == 1:
+        reward = int(round(amount * s["number_near_refund_ratio"]))
+        status = "قريب جداً"
+        result = "قريب"
+        await add_balance(
+            user_id,
+            reward,
+            tx_type="game_number_near_refund",
+            note="استرجاع جزئي من لعبة الرقم الذكي",
+            ref_type="game",
+            ref_id=user_id,
+        )
+
+    balance_after = balance_before - amount + reward
+
+    await _log_game(
+        user_id=user_id,
+        game_type="number",
+        amount=amount,
+        reward=reward,
+        result=result,
+        details=f"user_number={user_number}, actual_number={actual_number}",
+    )
+
+    await _notify_admin_game(
+        bot=message.bot,
+        user_id=user_id,
+        full_name=str(message.from_user.full_name or "مستخدم"),
+        username=message.from_user.username,
+        game_name="الرقم الذكي",
+        amount=amount,
+        reward=reward,
+        result=result,
+        balance_after=balance_after,
+    )
+
+    await state.clear()
+    await message.answer(
+        _build_number_result_text(
+            amount=amount,
+            user_number=user_number,
+            actual_number=actual_number,
             reward=reward,
             status=status,
             balance_after=balance_after,
@@ -884,6 +1270,19 @@ async def daily_box_handler(message: Message):
     )
 
     balance_after = balance_before + reward
+
+    await _notify_admin_game(
+        bot=message.bot,
+        user_id=user_id,
+        full_name=str(message.from_user.full_name or "مستخدم"),
+        username=message.from_user.username,
+        game_name="صندوق الحظ",
+        amount=0,
+        reward=reward,
+        result="استلام",
+        balance_after=balance_after,
+    )
+
     await message.answer(
         _build_box_success_text(reward, balance_after, vip_title),
         reply_markup=games_menu(is_admin=is_admin),
@@ -902,7 +1301,7 @@ async def games_log_handler(message: Message):
         return
 
     is_admin = _is_admin(message.from_user.id)
-    rows = await _get_recent_game_logs(message.from_user.id, limit=7)
+    rows = await _get_recent_game_logs(message.from_user.id, limit=10)
 
     await message.answer(
         _build_logs_text(rows),

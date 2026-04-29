@@ -2,16 +2,12 @@ from __future__ import annotations
 
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
-
-# =========================
-# إعدادات الأدمن
-# =========================
 ADMIN_ID = 6801424999
 
 
-# =========================
-# أدوات مساعدة
-# =========================
+# =========================================================
+# أدوات عامة
+# =========================================================
 def _row(*texts: str) -> list[KeyboardButton]:
     return [KeyboardButton(text=text) for text in texts]
 
@@ -46,17 +42,17 @@ def _is_admin_user(user_id: int | bool | None = None, is_admin: bool = False) ->
         return False
 
 
-# =========================
+# =========================================================
 # القائمة الرئيسية
-# =========================
+# =========================================================
 def main_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
     keyboard = [
         _row("👤 حسابي", "💼 محفظتي"),
         _row("🏦 استثماري", "💳 القروض"),
-        _row("📊 سوق النقاط", "📤 السحب"),
-        _row("🔄 تحويل النقاط", "🛍 المتجر"),
+        _row("💰 شراء النقاط", "📤 السحب"),
+        _row("🔄 تحويل النقاط", "🛒 المتجر"),
         _row("🎮 الألعاب", "🎁 الهدية اليومية"),
         _row("👥 الإحالة", "🧠 التحليلات"),
         _row("🪪 التوثيق", "🛟 الدعم"),
@@ -66,45 +62,39 @@ def main_menu(user_id: int | bool | None = None, is_admin: bool = False) -> Repl
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر القسم الذي تريد فتحه...",
-    )
+    return _menu(keyboard, "اختر القسم الذي تريد فتحه...")
 
 
-# =========================
+# =========================================================
 # قائمة الأدمن
-# =========================
+# =========================================================
 def admin_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
     keyboard = [
-        _row("📊 إحصائيات البوت", "👤 الدخول على مستخدم"),
+        _row("📊 إحصائيات البوت", "👥 كل المستخدمين"),
+        _row("👤 الدخول على مستخدم", "🔎 بحث عن مستخدم"),
         _row("➕ إضافة نقاط", "➖ خصم نقاط"),
         _row("🔒 حجز رصيد", "🔓 فك الحجز"),
         _row("🧊 تجميد", "🔥 فك التجميد"),
         _row("⛔ حظر مستخدم", "✅ إلغاء الحظر"),
         _row("📤 إدارة السحب", "💳 طلبات شراء النقاط"),
         _row("💳 عرض القروض", "🏦 عرض الاستثمار"),
-        _row("🪪 طلبات التوثيق", "📊 إدارة سوق النقاط"),
+        _row("🪪 طلبات التوثيق", "⚙️ تعديل إعداد"),
         _row("📣 إذاعة جماعية", "📝 رسالة لمستخدم"),
         _row("🔗 تعديل رابط", "📡 القنوات الإجبارية"),
-        _row("⚙️ تعديل إعداد"),
         _back_row(),
     ]
 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من لوحة الأدمن...",
-    )
+    return _menu(keyboard, "اختر من لوحة الأدمن...")
 
 
-# =========================
+# =========================================================
 # قائمة الملف الشخصي
-# =========================
+# =========================================================
 def profile_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -118,84 +108,69 @@ def profile_menu(user_id: int | bool | None = None, is_admin: bool = False) -> R
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من الملف الشخصي...",
-    )
+    return _menu(keyboard, "اختر من الملف الشخصي...")
 
 
-# =========================
+# =========================================================
 # قائمة الاستثمار
-# =========================
+# =========================================================
 def invest_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
     keyboard = [
         _row("🏦 عرض الخطط الاستثمارية", "📈 ملخص استثماري"),
-        _row("💎 توصية استثمارية", "🚀 ترقية عدادي"),
-        _row("📜 سجل الاستثمار", "🎯 أفضل خطة لي"),
+        _row("💼 محفظتي الاستثمارية", "💎 توصية استثمارية"),
+        _row("📜 سجل الاستثمار", "📑 عقدي الاستثماري"),
         _back_row(),
     ]
 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من مركز الاستثمار...",
-    )
+    return _menu(keyboard, "اختر من مركز الاستثمار...")
 
 
-# =========================
+# =========================================================
 # قائمة القروض
-# =========================
+# =========================================================
 def loans_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
     keyboard = [
-        _row("🏦 كشف أنظمة القروض", "🧮 احسب قرضي الآن"),
-        _row("💸 طلب قرض مباشر", "📜 قرضي الحالي"),
-        _row("📅 جدول الاستقطاع", "📊 تحليل القرض"),
-        _row("💳 خطة 6 أشهر • 4%", "💳 خطة 8 أشهر • 5.5%"),
-        _row("💳 خطة 10 أشهر • 7%", "💳 خطة 12 شهر • 9%"),
-        _row("💳 خطة 15 شهر • 12%"),
+        _row("💳 عرض القروض", "📜 قرضي الحالي"),
+        _row("🔥 إطفاء القرض", "🏦 القروض"),
         _back_row(),
     ]
 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من قسم القروض...",
-    )
+    return _menu(keyboard, "اختر من قسم القروض...")
 
 
-# =========================
+# =========================================================
 # قائمة المحفظة
-# =========================
+# =========================================================
 def wallet_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
     keyboard = [
         _row("💼 عرض المحفظة", "📈 أرباحي"),
         _row("📤 طلب سحب", "🔄 تحويل النقاط"),
-        _row("📜 سجل الحركات", "🎯 توصية مالية"),
+        _row("📜 سجل الحركات", "📜 كشف القرض"),
+        _row("🎯 توصية مالية"),
         _back_row(),
     ]
 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من مركز المحفظة...",
-    )
+    return _menu(keyboard, "اختر من مركز المحفظة...")
 
 
-# =========================
+# =========================================================
 # قائمة شراء النقاط
-# =========================
+# =========================================================
 def payments_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -209,37 +184,31 @@ def payments_menu(user_id: int | bool | None = None, is_admin: bool = False) -> 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر وسيلة شراء النقاط...",
-    )
+    return _menu(keyboard, "اختر وسيلة شراء النقاط...")
 
 
-# =========================
+# =========================================================
 # قائمة الألعاب
-# =========================
+# =========================================================
 def games_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
     keyboard = [
-        _row("🎁 صندوق الحظ", "🎡 عجلة الربح"),
-        _row("🎲 رمية النرد", "📜 سجل الألعاب"),
-        _row("📊 إحصائيات الألعاب", "🏆 إنجازاتي"),
+        _row("🪙 عملة الحظ", "🎲 لعبة النرد"),
+        _row("🎯 الرقم الذكي", "🎁 صندوق الحظ"),
+        _row("🔥 التوصية الذكية", "📜 سجل الألعاب"),
         _back_row(),
     ]
 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من قسم الألعاب...",
-    )
+    return _menu(keyboard, "اختر من قسم الألعاب...")
 
 
-# =========================
+# =========================================================
 # قائمة المتجر
-# =========================
+# =========================================================
 def shop_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -254,15 +223,12 @@ def shop_menu(user_id: int | bool | None = None, is_admin: bool = False) -> Repl
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من قسم المتجر...",
-    )
+    return _menu(keyboard, "اختر من قسم المتجر...")
 
 
-# =========================
+# =========================================================
 # قائمة الدعم
-# =========================
+# =========================================================
 def support_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -276,15 +242,12 @@ def support_menu(user_id: int | bool | None = None, is_admin: bool = False) -> R
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من مركز الدعم...",
-    )
+    return _menu(keyboard, "اختر من مركز الدعم...")
 
 
-# =========================
+# =========================================================
 # قائمة التحليلات
-# =========================
+# =========================================================
 def analytics_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -298,15 +261,12 @@ def analytics_menu(user_id: int | bool | None = None, is_admin: bool = False) ->
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من مركز التحليلات...",
-    )
+    return _menu(keyboard, "اختر من مركز التحليلات...")
 
 
-# =========================
+# =========================================================
 # قائمة الإحالة
-# =========================
+# =========================================================
 def referral_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -319,15 +279,12 @@ def referral_menu(user_id: int | bool | None = None, is_admin: bool = False) -> 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من قسم الإحالة...",
-    )
+    return _menu(keyboard, "اختر من قسم الإحالة...")
 
 
-# =========================
+# =========================================================
 # قائمة السحب
-# =========================
+# =========================================================
 def withdraw_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -340,15 +297,12 @@ def withdraw_menu(user_id: int | bool | None = None, is_admin: bool = False) -> 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من قسم السحب...",
-    )
+    return _menu(keyboard, "اختر من قسم السحب...")
 
 
-# =========================
+# =========================================================
 # قائمة التحويل
-# =========================
+# =========================================================
 def transfer_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -361,37 +315,12 @@ def transfer_menu(user_id: int | bool | None = None, is_admin: bool = False) -> 
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من قسم التحويل...",
-    )
+    return _menu(keyboard, "اختر من قسم التحويل...")
 
 
-# =========================
-# قائمة السوق
-# =========================
-def points_market_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
-    admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
-
-    keyboard = [
-        _row("💰 شراء النقاط", "📤 بيع النقاط"),
-        _row("🛒 عروضي", "📜 سجل السوق"),
-        _row("📈 سعر السوق", "📋 تعليمات السوق"),
-        _back_row(),
-    ]
-
-    if admin_mode:
-        keyboard.append(_admin_row())
-
-    return _menu(
-        keyboard,
-        "اختر من سوق النقاط...",
-    )
-
-
-# =========================
+# =========================================================
 # قائمة الهدية اليومية
-# =========================
+# =========================================================
 def daily_gift_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -404,15 +333,12 @@ def daily_gift_menu(user_id: int | bool | None = None, is_admin: bool = False) -
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من مركز الهدية اليومية...",
-    )
+    return _menu(keyboard, "اختر من مركز الهدية اليومية...")
 
 
-# =========================
+# =========================================================
 # قائمة التوثيق
-# =========================
+# =========================================================
 def kyc_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -425,15 +351,12 @@ def kyc_menu(user_id: int | bool | None = None, is_admin: bool = False) -> Reply
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "اختر من قسم توثيق الحساب...",
-    )
+    return _menu(keyboard, "اختر من قسم توثيق الحساب...")
 
 
-# =========================
+# =========================================================
 # قائمة الإلغاء
-# =========================
+# =========================================================
 def cancel_menu(user_id: int | bool | None = None, is_admin: bool = False) -> ReplyKeyboardMarkup:
     admin_mode = _is_admin_user(user_id=user_id, is_admin=is_admin)
 
@@ -445,7 +368,4 @@ def cancel_menu(user_id: int | bool | None = None, is_admin: bool = False) -> Re
     if admin_mode:
         keyboard.append(_admin_row())
 
-    return _menu(
-        keyboard,
-        "يمكنك الإلغاء أو الرجوع...",
-    )
+    return _menu(keyboard, "يمكنك الإلغاء أو الرجوع...")

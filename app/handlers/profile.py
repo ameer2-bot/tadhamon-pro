@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 from html import escape
+from typing import Any
 
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.types import Message
 
 from app.keyboards import main_menu, profile_menu
 from app.services.db import (
     get_active_loan,
+    get_investments_summary,
     get_pending_withdrawal,
     get_referrals_count,
     get_user,
-    get_investments_summary,
 )
 
 router = Router()
@@ -31,6 +32,9 @@ SECURITY_TEXTS = {"🛡 أمان الحساب"}
 BACK_TEXTS = {"⬅️ رجوع", "⬅️ رجوع للقائمة الرئيسية", "رجوع"}
 
 
+# =========================================================
+# أدوات عامة
+# =========================================================
 def _is_admin(user_id: int) -> bool:
     try:
         return int(user_id) == int(ADMIN_ID)
@@ -38,14 +42,16 @@ def _is_admin(user_id: int) -> bool:
         return False
 
 
-def _to_int(value, default: int = 0) -> int:
+def _to_int(value: Any, default: int = 0) -> int:
     try:
-        return int(value or 0)
+        if isinstance(value, str):
+            value = value.replace(",", "").replace(" ", "")
+        return int(float(value or 0))
     except Exception:
         return default
 
 
-def _fmt_points(value: int) -> str:
+def _fmt_points(value: Any) -> str:
     return f"{_to_int(value):,}"
 
 
@@ -66,12 +72,12 @@ def _fmt_iqd_from_points(points: int) -> str:
         return "0 د.ع"
 
 
-def _safe_get(row, key: str, default=0):
+def _safe_get(row: Any, key: str, default: Any = 0):
     try:
-        return row.get(key, default)
+        return row[key]
     except Exception:
         try:
-            return row[key]
+            return row.get(key, default)
         except Exception:
             return default
 
@@ -95,27 +101,42 @@ def _available_balance(balance: int, locked_balance: int) -> int:
     return value if value > 0 else 0
 
 
+# =========================================================
+# حالات النصوص
+# =========================================================
 def _loan_status_text(active_loan) -> str:
     if not active_loan:
         return "لا يوجد قرض نشط"
 
-    status = str(_safe_get(active_loan, "status", "active"))
-    if status == "late":
-        return "متأخر"
-    if status == "pending":
-        return "قيد الانتظار"
-    return "نشط"
+    status = str(_safe_get(active_loan, "status", "active")).strip().lower()
+    mapping = {
+        "pending": "قيد الانتظار",
+        "active": "نشط",
+        "late": "متأخر",
+        "closed": "مغلق",
+        "rejected": "مرفوض",
+    }
+    return mapping.get(status, "غير معروف")
 
 
 def _withdraw_status_text(pending_withdrawal) -> str:
     if not pending_withdrawal:
         return "لا يوجد طلب سحب مفتوح"
-    status = str(_safe_get(pending_withdrawal, "status", "pending"))
-    if status == "processing":
-        return "قيد المعالجة"
-    return "قيد الانتظار"
+
+    status = str(_safe_get(pending_withdrawal, "status", "pending")).strip().lower()
+    mapping = {
+        "pending": "قيد الانتظار",
+        "processing": "قيد المعالجة",
+        "paid": "مدفوع",
+        "failed": "مرفوض",
+        "rejected": "مرفوض",
+    }
+    return mapping.get(status, "غير معروف")
 
 
+# =========================================================
+# بناء النصوص
+# =========================================================
 def _build_profile_text(
     *,
     full_name: str,
@@ -316,7 +337,10 @@ def _build_kyc_text() -> str:
     )
 
 
-async def _get_profile_context(user_id: int) -> dict:
+# =========================================================
+# جلب البيانات
+# =========================================================
+async def _get_profile_context(user_id: int) -> dict[str, Any]:
     user = await get_user(user_id)
     summary = await get_investments_summary(user_id)
     active_loan = await get_active_loan(user_id)
@@ -330,22 +354,38 @@ async def _get_profile_context(user_id: int) -> dict:
     locked_balance = _to_int(_safe_get(user, "locked_balance", 0))
     available_balance = _available_balance(balance, locked_balance)
 
+    active_value = _to_int(_safe_get(summary, "active_value", 0))
+    if active_value <= 0:
+        active_value = _to_int(_safe_get(summary, "highest_counter", 0))
+
+    total_invested = _to_int(_safe_get(user, "total_invested", 0))
+    if total_invested <= 0:
+        total_invested = _to_int(_safe_get(summary, "total_invested", 0))
+
+    total_profit = _to_int(_safe_get(user, "total_profit", 0))
+    total_withdrawn = _to_int(_safe_get(user, "total_withdrawn", 0))
+    if total_withdrawn <= 0:
+        total_withdrawn = _to_int(_safe_get(user, "total_withdraw", 0))
+
     return {
         "user": user,
         "summary": summary,
         "active_loan": active_loan,
         "pending_withdrawal": pending_withdrawal,
-        "referrals_count": referrals_count,
+        "referrals_count": _to_int(referrals_count, 0),
         "balance": balance,
         "locked_balance": locked_balance,
         "available_balance": available_balance,
-        "total_invested": _to_int(_safe_get(user, "total_invested", 0)),
-        "total_profit": _to_int(_safe_get(user, "total_profit", 0)),
-        "total_withdrawn": _to_int(_safe_get(user, "total_withdrawn", 0)),
-        "active_value": _to_int(_safe_get(summary, "active_value", 0)),
+        "total_invested": total_invested,
+        "total_profit": total_profit,
+        "total_withdrawn": total_withdrawn,
+        "active_value": active_value,
     }
 
 
+# =========================================================
+# المعالجات
+# =========================================================
 @router.message(lambda message: (message.text or "").strip() in BACK_TEXTS)
 async def back_to_main_handler(message: Message):
     is_admin = _is_admin(message.from_user.id) if message.from_user else False
@@ -392,7 +432,11 @@ async def profile_handler(message: Message):
 
 @router.message(lambda message: (message.text or "").strip() in KYC_TEXTS)
 async def profile_kyc_handler(message: Message):
-    is_admin = _is_admin(message.from_user.id) if message.from_user else False
+    if not message.from_user:
+        return
+
+    is_admin = _is_admin(message.from_user.id)
+
     await message.answer(
         _build_kyc_text(),
         reply_markup=profile_menu(is_admin=is_admin),
@@ -456,7 +500,11 @@ async def profile_profits_handler(message: Message):
 
 @router.message(lambda message: (message.text or "").strip() in NOTIFICATIONS_TEXTS)
 async def profile_notifications_handler(message: Message):
-    is_admin = _is_admin(message.from_user.id) if message.from_user else False
+    if not message.from_user:
+        return
+
+    is_admin = _is_admin(message.from_user.id)
+
     await message.answer(
         _build_notifications_text(),
         reply_markup=profile_menu(is_admin=is_admin),
@@ -466,8 +514,11 @@ async def profile_notifications_handler(message: Message):
 
 @router.message(lambda message: (message.text or "").strip() in SECURITY_TEXTS)
 async def profile_security_handler(message: Message):
-    is_admin = _is_admin(message.from_user.id) if message.from_user else False
-    username = message.from_user.username if message.from_user else None
+    if not message.from_user:
+        return
+
+    is_admin = _is_admin(message.from_user.id)
+    username = message.from_user.username
 
     await message.answer(
         _build_security_text(username),

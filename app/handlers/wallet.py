@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+from typing import Any
 
 from aiogram import F, Router
 from aiogram.types import Message
@@ -24,6 +25,9 @@ SMART_TIP_TEXTS = {"🎯 توصية مالية"}
 BACK_TEXTS = {"⬅️ رجوع", "⬅️ رجوع للقائمة الرئيسية", "رجوع"}
 
 
+# =========================================================
+# أدوات عامة
+# =========================================================
 def _is_admin(user_id: int) -> bool:
     try:
         return int(user_id) == int(ADMIN_ID)
@@ -31,14 +35,16 @@ def _is_admin(user_id: int) -> bool:
         return False
 
 
-def _to_int(value, default: int = 0) -> int:
+def _to_int(value: Any, default: int = 0) -> int:
     try:
-        return int(value or 0)
+        if isinstance(value, str):
+            value = value.replace(",", "").replace(" ", "")
+        return int(float(value or 0))
     except Exception:
         return default
 
 
-def _fmt_points(value: int) -> str:
+def _fmt_points(value: Any) -> str:
     return f"{_to_int(value):,}"
 
 
@@ -59,12 +65,12 @@ def _fmt_iqd(points: int) -> str:
         return "0 د.ع"
 
 
-def _safe_get(user: dict, key: str, default=0):
+def _safe_get(user: Any, key: str, default=0):
     try:
-        return user.get(key, default)
+        return user[key]
     except Exception:
         try:
-            return user[key]
+            return user.get(key, default)
         except Exception:
             return default
 
@@ -98,6 +104,9 @@ def _wallet_menu_for(message: Message):
     return wallet_menu(is_admin=is_admin)
 
 
+# =========================================================
+# النصوص
+# =========================================================
 def _build_intro(full_name: str) -> str:
     return (
         f"💼 <b>المحفظة الذكية | {full_name}</b>\n\n"
@@ -254,6 +263,9 @@ def _build_methods_text(min_withdraw_points: int) -> str:
     )
 
 
+# =========================================================
+# المعالجات
+# =========================================================
 @router.message(F.text.in_(BACK_TEXTS))
 async def back_to_main_handler(message: Message):
     await message.answer(
@@ -402,4 +414,190 @@ async def wallet_smart_tip_handler(message: Message):
         ),
         reply_markup=_wallet_menu_for(message),
         parse_mode="HTML",
+    )
+
+# =========================================================
+# كشف القرض داخل المحفظة
+# =========================================================
+from app.services.db import fetch_one as _wallet_fetch_one, fetch_all as _wallet_fetch_all
+
+WALLET_LOAN_STATEMENT_TEXTS = {"📜 كشف القرض", "💳 كشف القرض", "📊 كشف القرض", "قرضي", "كشف القرض"}
+
+
+def _loan_to_int(value, default: int = 0) -> int:
+    try:
+        if isinstance(value, str):
+            value = value.replace(",", "").replace(" ", "").strip()
+        return int(float(value or 0))
+    except Exception:
+        return default
+
+
+def _loan_fmt(value: int) -> str:
+    return f"{_loan_to_int(value):,}"
+
+
+def _loan_get(row, key: str, default=None):
+    try:
+        return row[key]
+    except Exception:
+        try:
+            return row.get(key, default)
+        except Exception:
+            return default
+
+
+async def _wallet_get_loan_statement(user_id: int) -> dict | None:
+    loan = await _wallet_fetch_one(
+        """
+        SELECT *
+        FROM loans
+        WHERE user_id=?
+          AND status IN ('pending', 'active', 'late', 'closed')
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        user_id,
+    )
+
+    if not loan:
+        return None
+
+    loan_id = _loan_to_int(_loan_get(loan, "id", 0))
+
+    installments = await _wallet_fetch_all(
+        """
+        SELECT *
+        FROM loan_installments
+        WHERE loan_id=?
+        ORDER BY installment_no ASC
+        """,
+        loan_id,
+    )
+
+    paid_count = 0
+    late_count = 0
+    partial_count = 0
+    pending_count = 0
+    paid_sum = 0
+    remaining_installments_sum = 0
+    next_installment = None
+
+    for inst in installments:
+        status = str(_loan_get(inst, "status", "") or "").strip().lower()
+        amount = _loan_to_int(_loan_get(inst, "amount", 0))
+        paid_amount = _loan_to_int(_loan_get(inst, "paid_amount", 0))
+
+        paid_sum += paid_amount
+
+        if status == "paid":
+            paid_count += 1
+        elif status == "late":
+            late_count += 1
+            remaining_installments_sum += max(0, amount - paid_amount)
+        elif status == "partial":
+            partial_count += 1
+            remaining_installments_sum += max(0, amount - paid_amount)
+        else:
+            pending_count += 1
+            remaining_installments_sum += max(0, amount - paid_amount)
+
+        if next_installment is None and status != "paid":
+            next_installment = inst
+
+    total_repay = _loan_to_int(_loan_get(loan, "total_repay", 0))
+    paid_amount_main = _loan_to_int(_loan_get(loan, "paid_amount", 0))
+    paid_amount = max(paid_sum, paid_amount_main)
+
+    remaining_amount = _loan_to_int(_loan_get(loan, "remaining_amount", 0))
+    if remaining_amount <= 0 and str(_loan_get(loan, "status", "")) != "closed":
+        remaining_amount = max(0, total_repay - paid_amount)
+
+    return {
+        "loan": loan,
+        "installments": installments,
+        "paid_count": paid_count,
+        "late_count": late_count,
+        "partial_count": partial_count,
+        "pending_count": pending_count,
+        "paid_amount": paid_amount,
+        "remaining_amount": remaining_amount,
+        "remaining_installments_sum": remaining_installments_sum,
+        "next_installment": next_installment,
+    }
+
+
+def _wallet_build_loan_statement_text(statement: dict | None) -> str:
+    if not statement:
+        return (
+            "📜 <b>كشف القرض</b>\n\n"
+            "لا يوجد لديك قرض حالي أو سابق."
+        )
+
+    loan = statement["loan"]
+    next_inst = statement.get("next_installment")
+
+    loan_id = _loan_to_int(_loan_get(loan, "id", 0))
+    principal = _loan_to_int(_loan_get(loan, "principal", _loan_get(loan, "amount", 0)))
+    total_repay = _loan_to_int(_loan_get(loan, "total_repay", 0))
+    monthly = _loan_to_int(_loan_get(loan, "monthly_installment", 0))
+    months = _loan_to_int(_loan_get(loan, "plan_months", _loan_get(loan, "months", 0)))
+    rate = _loan_get(loan, "interest_rate", 0)
+    status = str(_loan_get(loan, "status", "غير محدد") or "غير محدد")
+    late_amount = _loan_to_int(_loan_get(loan, "late_amount", 0))
+    next_due = str(_loan_get(loan, "next_due_at", "غير محدد") or "غير محدد")
+
+    paid_count = _loan_to_int(statement.get("paid_count", 0))
+    late_count = _loan_to_int(statement.get("late_count", 0))
+    partial_count = _loan_to_int(statement.get("partial_count", 0))
+    pending_count = _loan_to_int(statement.get("pending_count", 0))
+    paid_amount = _loan_to_int(statement.get("paid_amount", 0))
+    remaining_amount = _loan_to_int(statement.get("remaining_amount", 0))
+    installments_count = len(statement.get("installments", []))
+
+    next_text = "لا يوجد قسط قادم"
+    if next_inst:
+        next_text = (
+            f"قسط #{_loan_to_int(_loan_get(next_inst, 'installment_no', 0))} | "
+            f"{_loan_fmt(_loan_get(next_inst, 'amount', 0))} نقطة | "
+            f"موعده: {str(_loan_get(next_inst, 'due_at', 'غير محدد'))[:19].replace('T', ' ')}"
+        )
+
+    return (
+        "📜 <b>كشف القرض الكامل</b>\n\n"
+        f"• <b>رقم القرض:</b> #{loan_id}\n"
+        f"• <b>الحالة:</b> {status}\n"
+        f"• <b>مدة القرض:</b> {months} شهر\n"
+        f"• <b>نسبة الفائدة:</b> {rate}%\n\n"
+        "━━━━━━━━━━━━━━━\n"
+        "<b>💰 المبالغ</b>\n\n"
+        f"• <b>مبلغ القرض:</b> {_loan_fmt(principal)} نقطة\n"
+        f"• <b>إجمالي السداد:</b> {_loan_fmt(total_repay)} نقطة\n"
+        f"• <b>القسط الشهري:</b> {_loan_fmt(monthly)} نقطة\n"
+        f"• <b>المسدّد:</b> {_loan_fmt(paid_amount)} نقطة\n"
+        f"• <b>المتبقي:</b> {_loan_fmt(remaining_amount)} نقطة\n"
+        f"• <b>المتأخرات:</b> {_loan_fmt(late_amount)} نقطة\n\n"
+        "━━━━━━━━━━━━━━━\n"
+        "<b>📅 الأقساط</b>\n\n"
+        f"• <b>عدد الأقساط:</b> {installments_count}\n"
+        f"• <b>المسددة:</b> {paid_count}\n"
+        f"• <b>المتبقية:</b> {pending_count}\n"
+        f"• <b>الجزئية:</b> {partial_count}\n"
+        f"• <b>المتأخرة:</b> {late_count}\n"
+        f"• <b>الاستحقاق القادم:</b> {next_due[:19].replace('T', ' ')}\n"
+        f"• <b>القسط القادم:</b> {next_text}"
+    )
+
+
+@router.message(F.text.in_(WALLET_LOAN_STATEMENT_TEXTS))
+async def wallet_loan_statement_handler(message: Message):
+    if not message.from_user:
+        return
+
+    statement = await _wallet_get_loan_statement(message.from_user.id)
+
+    await message.answer(
+        _wallet_build_loan_statement_text(statement),
+        parse_mode="HTML",
+        reply_markup=wallet_menu(user_id=message.from_user.id, is_admin=(message.from_user.id == ADMIN_ID)),
     )

@@ -1,26 +1,37 @@
 from __future__ import annotations
 
 from html import escape
+from typing import Any
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from app.keyboards import main_menu, withdraw_menu
 from app.services.db import (
-    create_withdraw_order,
     deduct_balance,
-    get_active_loan,
+    execute_return_id,
+    fetch_one,
     get_pending_withdrawal,
     get_setting,
     get_user,
+    get_user_kyc_status,
+    get_locked_balance,
+    set_locked_balance,
+    now_iso,
+    mark_withdraw_paid,
+    mark_withdraw_failed,
 )
 
 router = Router()
 
 ADMIN_ID = 6801424999
-
 MIN_WITHDRAW_POINTS = 50_000
 POINTS_PER_USD = 5_000
 IQD_PER_USD = 1320
@@ -35,6 +46,7 @@ CANCEL_TEXTS = {"إلغاء", "الغاء", "❌ إلغاء", "❌ إلغاء ا
 
 METHOD_ZAIN_TEXTS = {"1", "زين", "زين كاش", "💚 زين كاش"}
 METHOD_MASTER_TEXTS = {"2", "ماستر", "ماستر كارد", "💳 ماستر كارد"}
+VALID_METHODS = {"ZainCash", "MasterCard"}
 
 
 class WithdrawStates(StatesGroup):
@@ -50,9 +62,11 @@ def _is_admin(user_id: int) -> bool:
         return False
 
 
-def _to_int(value, default: int = 0) -> int:
+def _to_int(value: Any, default: int = 0) -> int:
     try:
-        return int(value or 0)
+        if isinstance(value, str):
+            value = value.replace(",", "").replace(" ", "").strip()
+        return int(float(value or 0))
     except Exception:
         return default
 
@@ -63,26 +77,27 @@ def _fmt_points(value: int) -> str:
 
 def _fmt_usd(points: int) -> str:
     try:
-        usd = float(_to_int(points)) / float(POINTS_PER_USD)
-        return f"{usd:,.2f}$"
+        return f"{float(_to_int(points)) / POINTS_PER_USD:,.2f}$"
     except Exception:
         return "0.00$"
 
 
 def _fmt_iqd(points: int) -> str:
     try:
-        usd = float(_to_int(points)) / float(POINTS_PER_USD)
-        iqd = usd * float(IQD_PER_USD)
-        return f"{iqd:,.0f} د.ع"
+        usd = float(_to_int(points)) / POINTS_PER_USD
+        return f"{usd * IQD_PER_USD:,.0f} د.ع"
     except Exception:
         return "0 د.ع"
 
 
-def _safe_get(row, key: str, default=0):
+def _safe_get(row: Any, key: str, default: Any = 0) -> Any:
     try:
         return row[key]
     except Exception:
-        return default
+        try:
+            return row.get(key, default)
+        except Exception:
+            return default
 
 
 def _safe_text(value: object, default: str = "غير محدد") -> str:
@@ -91,8 +106,7 @@ def _safe_text(value: object, default: str = "غير محدد") -> str:
 
 
 def _available_balance(balance: int, locked_balance: int) -> int:
-    value = _to_int(balance) - _to_int(locked_balance)
-    return value if value > 0 else 0
+    return max(0, _to_int(balance) - _to_int(locked_balance))
 
 
 def _is_back_text(text: str) -> bool:
@@ -105,257 +119,104 @@ def _is_cancel_text(text: str) -> bool:
 
 def _main_menu_for(message: Message):
     is_admin = _is_admin(message.from_user.id) if message.from_user else False
-    return main_menu(is_admin=is_admin)
+    return main_menu(user_id=message.from_user.id, is_admin=is_admin)
 
 
 def _withdraw_menu_for(message: Message):
     is_admin = _is_admin(message.from_user.id) if message.from_user else False
-    return withdraw_menu(is_admin=is_admin)
+    return withdraw_menu(user_id=message.from_user.id, is_admin=is_admin)
+
+
+def _admin_withdraw_buttons(order_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ موافقة السحب", callback_data=f"withdraw_admin:paid:{order_id}"),
+                InlineKeyboardButton(text="❌ رفض السحب", callback_data=f"withdraw_admin:fail:{order_id}"),
+            ]
+        ]
+    )
 
 
 async def _get_min_withdraw_points() -> int:
-    try:
-        value = await get_setting("withdraw_min_points", None)
-        points = _to_int(value)
-        if points > 0:
-            return points
-    except Exception:
-        pass
-
-    try:
-        value = await get_setting("min_withdraw_points", MIN_WITHDRAW_POINTS)
-        points = _to_int(value)
-        return points if points > 0 else MIN_WITHDRAW_POINTS
-    except Exception:
-        return MIN_WITHDRAW_POINTS
+    value = await get_setting("withdraw_min_points", MIN_WITHDRAW_POINTS)
+    points = _to_int(value, MIN_WITHDRAW_POINTS)
+    return points if points > 0 else MIN_WITHDRAW_POINTS
 
 
-def _build_intro() -> str:
-    return (
-        "📤 <b>مركز السحب الذكي</b>\n\n"
-        "مرحبًا بك في قسم السحب داخل <b>التضامن</b>.\n"
-        "هنا يمكنك مراجعة أهليتك الحالية، معرفة رصيدك المتاح، "
-        "والاطلاع على الشروط والوسائل المعتمدة قبل إرسال الطلب."
+async def _is_verified_for_withdraw(user_id: int) -> bool:
+    status = await get_user_kyc_status(user_id)
+    return str(status).strip() == "approved"
+
+
+async def _loan_blocks_withdraw(user_id: int) -> tuple[bool, str]:
+    row = await fetch_one(
+        """
+        SELECT id, status, late_amount
+        FROM loans
+        WHERE user_id=?
+          AND (status='pending' OR status='late' OR COALESCE(late_amount, 0) > 0)
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        user_id,
     )
 
+    if not row:
+        return False, ""
 
-def _build_balance_section(balance: int, locked_balance: int, available_balance: int) -> str:
-    return (
-        "━━━━━━━━━━━━━━━\n"
-        "<b>💳 وضع رصيدك الحالي</b>\n\n"
-        f"• <b>الرصيد الحالي:</b> {_fmt_points(balance)} نقطة | {_fmt_usd(balance)} | {_fmt_iqd(balance)}\n"
-        f"• <b>الرصيد المحجوز:</b> {_fmt_points(locked_balance)} نقطة | {_fmt_usd(locked_balance)} | {_fmt_iqd(locked_balance)}\n"
-        f"• <b>الرصيد المتاح للسحب:</b> {_fmt_points(available_balance)} نقطة | {_fmt_usd(available_balance)} | {_fmt_iqd(available_balance)}"
-    )
+    status = str(_safe_get(row, "status", "") or "")
+    late_amount = _to_int(_safe_get(row, "late_amount", 0))
 
+    if status == "pending":
+        return True, "لديك طلب قرض قيد المراجعة، لا يمكن السحب حتى يتم قبوله أو رفضه."
 
-def _build_conditions_section(min_withdraw_points: int) -> str:
-    return (
-        "━━━━━━━━━━━━━━━\n"
-        "<b>📋 شروط السحب الحالية</b>\n\n"
-        f"• <b>الحد الأدنى للسحب:</b> {_fmt_points(min_withdraw_points)} نقطة | {_fmt_usd(min_withdraw_points)}\n"
-        "• يجب أن لا يوجد <b>طلب سحب مفتوح</b>\n"
-        "• يجب أن لا يوجد <b>قرض نشط أو مبلغ متأخر</b> يمنع السحب\n"
-        "• يتم الاعتماد على <b>الرصيد المتاح</b> وليس الرصيد الكلي فقط"
-    )
+    if status == "late" or late_amount > 0:
+        return True, "عليك قسط أو متأخرات قرض. سدّد القسط أولاً حتى يتم تفعيل السحب."
+
+    return False, ""
 
 
-def _build_methods_section() -> str:
-    return (
-        "━━━━━━━━━━━━━━━\n"
-        "<b>💸 وسائل السحب المعتمدة</b>\n\n"
-        "• <b>زين كاش</b>\n"
-        "• <b>ماستر كارد</b>\n\n"
-        "سيتم اختيار الوسيلة داخل نموذج السحب النهائي."
-    )
-
-
-def _build_status_section(
-    available_balance: int,
-    min_withdraw_points: int,
-    has_pending_withdrawal: bool,
-    has_active_loan: bool,
-) -> str:
-    eligible = (
-        available_balance >= min_withdraw_points
-        and not has_pending_withdrawal
-        and not has_active_loan
-    )
-
-    status_text = "✅ <b>مؤهل مبدئيًا للسحب</b>" if eligible else "⏳ <b>غير مؤهل حاليًا للسحب</b>"
-
-    notes: list[str] = []
-
-    if available_balance < min_withdraw_points:
-        needed = min_withdraw_points - available_balance
-        notes.append(f"• <b>المتبقي للوصول إلى الحد الأدنى:</b> {_fmt_points(needed)} نقطة")
-
-    if has_pending_withdrawal:
-        notes.append("• لديك <b>طلب سحب مفتوح</b> بالفعل، ولا يمكن فتح طلب جديد حاليًا")
-
-    if has_active_loan:
-        notes.append("• لديك <b>قرض أو التزام نشط</b> يمنع السحب حسب نظام التضامن")
-
-    if not notes:
-        notes.append("• حسابك مستوفٍ للشروط الأساسية الحالية للدخول إلى مرحلة إنشاء الطلب")
-
-    return (
-        "━━━━━━━━━━━━━━━\n"
-        "<b>📌 حالتك الحالية</b>\n\n"
-        f"• <b>النتيجة:</b> {status_text}\n"
-        + "\n".join(notes)
-    )
-
-
-def _build_smart_tip(
-    available_balance: int,
-    min_withdraw_points: int,
-    has_pending_withdrawal: bool,
-    has_active_loan: bool,
-) -> str:
-    if has_pending_withdrawal:
-        return (
-            "🧠 <b>توجيه ذكي</b>\n\n"
-            "بما أن لديك طلب سحب قيد المعالجة، الأفضل الآن متابعة حالته وعدم إنشاء أي عملية جديدة حتى يتم حسمه."
+async def _create_withdraw_order_relaxed(
+    *,
+    user_id: int,
+    amount: int,
+    method: str,
+    wallet_info: str,
+) -> tuple[bool, str, int | None]:
+    order_id = await execute_return_id(
+        """
+        INSERT INTO withdraw_orders (
+            user_id, amount, points, method, wallet_info,
+            status, created_at, updated_at
         )
-
-    if has_active_loan:
-        return (
-            "🧠 <b>توجيه ذكي</b>\n\n"
-            "حسابك مرتبط حاليًا بقرض أو التزام نشط، لذلك الأفضل مراجعة قسم القروض أولًا ومعرفة ما المطلوب قبل محاولة السحب."
-        )
-
-    if available_balance < 10_000:
-        return (
-            "🧠 <b>توجيه ذكي</b>\n\n"
-            "رصيدك المتاح ما زال في مرحلة البداية. ركّز الآن على الهدية اليومية والإحالات والأرباح الاستثمارية لبناء رصيد أسرع."
-        )
-
-    if available_balance < min_withdraw_points:
-        needed = min_withdraw_points - available_balance
-        return (
-            "🧠 <b>توجيه ذكي</b>\n\n"
-            f"أنت بحاجة إلى <b>{_fmt_points(needed)}</b> نقطة إضافية للوصول إلى الحد الأدنى للسحب. "
-            "يمكنك دعم رصيدك عبر الاستثمار أو النشاط اليومي أو الإحالات."
-        )
-
-    return (
-        "🧠 <b>توجيه ذكي</b>\n\n"
-        "أنت قريب من إنشاء طلب سحب ناجح. جهّز وسيلة السحب والبيانات بشكل صحيح ثم أكمل الطلب."
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+        """,
+        user_id,
+        amount,
+        amount,
+        method,
+        wallet_info,
+        now_iso(),
+        now_iso(),
     )
 
-
-def _build_footer() -> str:
-    return (
-        "━━━━━━━━━━━━━━━\n"
-        "<b>⚙️ ملاحظة مهمة</b>\n\n"
-        "عند إنشاء طلب السحب يتم حجز المبلغ تلقائيًا من رصيدك، "
-        "ويتم إرسال الطلب إلى الإدارة للمراجعة والمتابعة داخل النظام.\n\n"
-        "🚀 السحب في التضامن مصمم ليكون واضحًا، منظمًا، وآمنًا للمستخدم."
+    ok, msg, _new_balance = await deduct_balance(
+        user_id=user_id,
+        amount=amount,
+        tx_type="withdraw_hold",
+        note=f"حجز مبلغ طلب سحب #{order_id}",
+        ref_type="withdraw",
+        ref_id=order_id,
     )
 
+    if not ok:
+        return False, msg, None
 
-def _build_methods_details_text(min_withdraw_points: int) -> str:
-    return (
-        "💳 <b>تفاصيل وسائل السحب</b>\n\n"
-        "• <b>زين كاش</b>\n"
-        "مناسبة للسحب المحلي والتحويل السريع داخل العراق حسب توفر الخدمة.\n\n"
-        "• <b>ماستر كارد</b>\n"
-        "مناسبة للمستخدمين الذين يفضلون استلام السحب على البطاقة.\n\n"
-        f"📌 <b>الحد الأدنى للسحب:</b> {_fmt_points(min_withdraw_points)} نقطة\n"
-        "📌 عند إنشاء الطلب، تختار الوسيلة وتدخل البيانات الخاصة بها."
-    )
+    locked = await get_locked_balance(user_id)
+    await set_locked_balance(user_id, locked + amount)
 
-
-def _build_status_details_text(pending_withdrawal) -> str:
-    if not pending_withdrawal:
-        return (
-            "📜 <b>حالة السحب</b>\n\n"
-            "لا يوجد لديك طلب سحب مفتوح حاليًا.\n"
-            "📌 عند إنشاء طلب جديد، ستظهر حالته هنا بشكل واضح."
-        )
-
-    order_id = _to_int(_safe_get(pending_withdrawal, "id", 0))
-    amount = _to_int(_safe_get(pending_withdrawal, "amount", 0))
-    points = _to_int(_safe_get(pending_withdrawal, "points", amount))
-    method = _safe_text(_safe_get(pending_withdrawal, "method", "غير محدد"), "غير محدد")
-    status = _safe_text(_safe_get(pending_withdrawal, "status", "pending"), "pending")
-    created_at = _safe_text(_safe_get(pending_withdrawal, "created_at", "غير محدد"), "غير محدد")
-
-    return (
-        "📜 <b>حالة السحب الحالية</b>\n\n"
-        f"• <b>رقم الطلب:</b> #{order_id}\n"
-        f"• <b>المبلغ:</b> {_fmt_points(amount)} نقطة\n"
-        f"• <b>النقاط المسجلة:</b> {_fmt_points(points)} نقطة\n"
-        f"• <b>وسيلة السحب:</b> {method}\n"
-        f"• <b>الحالة:</b> {status}\n"
-        f"• <b>وقت الإنشاء:</b> {created_at}\n\n"
-        "📌 لا يمكن فتح طلب جديد ما دام هذا الطلب ما زال مفتوحًا."
-    )
-
-
-def _build_rules_details_text(min_withdraw_points: int) -> str:
-    return (
-        "📋 <b>شروط السحب التفصيلية</b>\n\n"
-        f"• <b>الحد الأدنى الحالي للسحب:</b> {_fmt_points(min_withdraw_points)} نقطة\n"
-        "• يجب أن يكون <b>الرصيد المتاح</b> كافيًا\n"
-        "• الرصيد المحجوز لا يُحتسب ضمن السحب\n"
-        "• وجود قرض نشط أو مبلغ متأخر قد يمنع السحب\n"
-        "• وجود طلب سحب مفتوح يمنع إنشاء طلب جديد\n"
-        "• يتم حجز المبلغ فور إنشاء الطلب النهائي\n\n"
-        "🧠 الالتزام بهذه الشروط يجعل السحب أوضح وأسرع وأكثر أمانًا."
-    )
-
-
-def _build_enter_amount_text(min_withdraw_points: int, available_balance: int) -> str:
-    return (
-        "💰 <b>إدخال مبلغ السحب</b>\n\n"
-        f"• <b>الحد الأدنى الحالي:</b> {_fmt_points(min_withdraw_points)} نقطة\n"
-        f"• <b>رصيدك المتاح للسحب:</b> {_fmt_points(available_balance)} نقطة\n\n"
-        "أرسل الآن مبلغ السحب بالنقاط.\n"
-        "للإلغاء اكتب: <b>❌ إلغاء العملية</b>"
-    )
-
-
-def _build_choose_method_text(amount: int) -> str:
-    return (
-        "💳 <b>اختر وسيلة السحب</b>\n\n"
-        f"• <b>المبلغ المطلوب:</b> {_fmt_points(amount)} نقطة | {_fmt_usd(amount)}\n\n"
-        "أرسل إحدى القيم التالية:\n"
-        "• <b>زين كاش</b>\n"
-        "• <b>ماستر كارد</b>\n\n"
-        "أو أرسل:\n"
-        "• <b>1</b> لزين كاش\n"
-        "• <b>2</b> لماستر كارد"
-    )
-
-
-def _build_enter_details_text(method: str) -> str:
-    if method == "ZainCash":
-        hint = "مثال: 07xxxxxxxxx"
-        method_text = "زين كاش"
-    else:
-        hint = "مثال: اسم صاحب البطاقة + آخر أرقام أو أي بيانات مطلوبة"
-        method_text = "ماستر كارد"
-
-    return (
-        f"✍️ <b>أدخل بيانات {method_text}</b>\n\n"
-        f"📌 مثال: {hint}\n\n"
-        "أرسل الآن البيانات المطلوبة كما تريد أن تصل للإدارة."
-    )
-
-
-def _build_create_success_text(order_id: int | None, amount: int, method: str) -> str:
-    order_text = f"#{_to_int(order_id)}" if order_id else "تم الإنشاء"
-    method_text = "زين كاش" if method == "ZainCash" else "ماستر كارد"
-
-    return (
-        "✅ <b>تم إنشاء طلب السحب بنجاح</b>\n\n"
-        f"• <b>رقم الطلب:</b> {order_text}\n"
-        f"• <b>المبلغ:</b> {_fmt_points(amount)} نقطة | {_fmt_usd(amount)}\n"
-        f"• <b>وسيلة السحب:</b> {method_text}\n\n"
-        "⏳ تم حجز المبلغ من رصيدك وإرسال الطلب إلى الإدارة للمراجعة."
-    )
+    return True, "تم إنشاء طلب السحب بنجاح", order_id
 
 
 def _build_admin_notify_text(
@@ -365,72 +226,20 @@ def _build_admin_notify_text(
     amount: int,
     method: str,
     details: str,
+    order_id: int | None,
 ) -> str:
     username_text = f"@{escape(username)}" if username else "بدون يوزر"
     method_text = "زين كاش" if method == "ZainCash" else "ماستر كارد"
 
     return (
         "📤 <b>طلب سحب جديد</b>\n\n"
-        f"• <b>الاسم:</b> {escape(full_name)}\n"
-        f"• <b>اليوزر:</b> {username_text}\n"
-        f"• <b>ID:</b> <code>{user_id}</code>\n"
-        f"• <b>المبلغ:</b> {_fmt_points(amount)} نقطة\n"
-        f"• <b>الوسيلة:</b> {method_text}\n"
-        f"• <b>البيانات:</b> {escape(details)}"
-    )
-
-
-@router.message(F.text.in_(BACK_TEXTS))
-async def back_to_main_handler(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer(
-        "⬅️ تم الرجوع إلى القائمة الرئيسية.",
-        reply_markup=_main_menu_for(message),
-    )
-
-
-@router.message(F.text.in_(WITHDRAW_INFO_TEXTS))
-async def withdraw_methods_handler(message: Message):
-    if not message.from_user:
-        return
-
-    min_withdraw_points = await _get_min_withdraw_points()
-
-    await message.answer(
-        _build_methods_details_text(min_withdraw_points),
-        reply_markup=_withdraw_menu_for(message),
-        parse_mode="HTML",
-    )
-
-
-@router.message(F.text.in_(WITHDRAW_STATUS_TEXTS))
-async def withdraw_status_handler(message: Message):
-    if not message.from_user:
-        return
-
-    try:
-        pending_withdrawal = await get_pending_withdrawal(message.from_user.id)
-    except Exception:
-        pending_withdrawal = None
-
-    await message.answer(
-        _build_status_details_text(pending_withdrawal),
-        reply_markup=_withdraw_menu_for(message),
-        parse_mode="HTML",
-    )
-
-
-@router.message(F.text.in_(WITHDRAW_RULES_TEXTS))
-async def withdraw_rules_handler(message: Message):
-    if not message.from_user:
-        return
-
-    min_withdraw_points = await _get_min_withdraw_points()
-
-    await message.answer(
-        _build_rules_details_text(min_withdraw_points),
-        reply_markup=_withdraw_menu_for(message),
-        parse_mode="HTML",
+        f"• رقم الطلب: <b>#{_to_int(order_id)}</b>\n"
+        f"• الاسم: <b>{escape(full_name)}</b>\n"
+        f"• اليوزر: <b>{username_text}</b>\n"
+        f"• ID: <code>{user_id}</code>\n"
+        f"• المبلغ: <b>{_fmt_points(amount)}</b> نقطة | {_fmt_usd(amount)} | {_fmt_iqd(amount)}\n"
+        f"• الوسيلة: <b>{method_text}</b>\n"
+        f"• البيانات: <code>{escape(details)}</code>"
     )
 
 
@@ -439,198 +248,173 @@ async def withdraw_handler(message: Message, state: FSMContext):
     if not message.from_user:
         return
 
-    user = await get_user(message.from_user.id)
+    user_id = message.from_user.id
+    user = await get_user(user_id)
     if not user:
         await message.answer("❌ لم يتم العثور على حسابك. اكتب /start أولاً.")
         return
 
-    min_withdraw_points = await _get_min_withdraw_points()
-
+    min_points = await _get_min_withdraw_points()
     balance = _to_int(_safe_get(user, "balance", 0))
-    locked_balance = _to_int(_safe_get(user, "locked_balance", 0))
-    available_balance = _available_balance(balance, locked_balance)
+    locked = _to_int(_safe_get(user, "locked_balance", 0))
+    available = _available_balance(balance, locked)
 
-    try:
-        pending_withdrawal = await get_pending_withdrawal(message.from_user.id)
-    except Exception:
-        pending_withdrawal = None
-
-    try:
-        active_loan = await get_active_loan(message.from_user.id)
-    except Exception:
-        active_loan = None
-
-    has_pending_withdrawal = bool(pending_withdrawal)
-    has_active_loan = bool(active_loan)
-
-    text = "\n\n".join(
-        [
-            _build_intro(),
-            _build_balance_section(balance, locked_balance, available_balance),
-            _build_conditions_section(min_withdraw_points),
-            _build_methods_section(),
-            _build_status_section(
-                available_balance=available_balance,
-                min_withdraw_points=min_withdraw_points,
-                has_pending_withdrawal=has_pending_withdrawal,
-                has_active_loan=has_active_loan,
-            ),
-            _build_smart_tip(
-                available_balance=available_balance,
-                min_withdraw_points=min_withdraw_points,
-                has_pending_withdrawal=has_pending_withdrawal,
-                has_active_loan=has_active_loan,
-            ),
-            _build_footer(),
-        ]
-    )
+    pending = await get_pending_withdrawal(user_id)
+    verified = await _is_verified_for_withdraw(user_id)
+    loan_blocked, loan_msg = await _loan_blocks_withdraw(user_id)
 
     await message.answer(
-        text,
+        "📤 <b>مركز السحب</b>\n\n"
+        f"• الرصيد الحالي: <b>{_fmt_points(balance)}</b>\n"
+        f"• المحجوز: <b>{_fmt_points(locked)}</b>\n"
+        f"• المتاح: <b>{_fmt_points(available)}</b>\n"
+        f"• الحد الأدنى: <b>{_fmt_points(min_points)}</b>\n\n"
+        "✅ القرض النشط لا يمنع السحب إذا لا توجد متأخرات.",
         reply_markup=_withdraw_menu_for(message),
         parse_mode="HTML",
     )
 
-    if has_pending_withdrawal:
-        await message.answer(
-            "⛔ لديك طلب سحب مفتوح حاليًا، لذلك لا يمكن إنشاء طلب جديد.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+    if not verified:
+        await message.answer("⛔ يجب توثيق حسابك أولاً قبل السحب من قسم 🪪 التوثيق.")
         return
 
-    if has_active_loan:
-        await message.answer(
-            "⛔ لديك قرض أو التزام نشط يمنع إنشاء طلب سحب حاليًا.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+    if pending:
+        await message.answer("⛔ لديك طلب سحب مفتوح حالياً.")
         return
 
-    if available_balance < min_withdraw_points:
-        await message.answer(
-            f"⛔ الحد الأدنى الحالي للسحب هو {_fmt_points(min_withdraw_points)} نقطة، ورصيدك المتاح أقل من ذلك.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+    if loan_blocked:
+        await message.answer(f"⛔ {loan_msg}")
+        return
+
+    if available < min_points:
+        await message.answer(f"⛔ الحد الأدنى للسحب هو {_fmt_points(min_points)} نقطة.")
         return
 
     await state.clear()
     await state.set_state(WithdrawStates.waiting_amount)
     await message.answer(
-        _build_enter_amount_text(min_withdraw_points, available_balance),
+        f"💰 أرسل مبلغ السحب بالأرقام.\n\nالمتاح: <b>{_fmt_points(available)}</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text.in_(WITHDRAW_INFO_TEXTS))
+async def withdraw_methods_handler(message: Message):
+    min_points = await _get_min_withdraw_points()
+    await message.answer(
+        "💳 <b>وسائل السحب</b>\n\n"
+        "• زين كاش\n"
+        "• ماستر كارد\n\n"
+        f"الحد الأدنى: <b>{_fmt_points(min_points)}</b> نقطة.",
         reply_markup=_withdraw_menu_for(message),
         parse_mode="HTML",
     )
 
 
+@router.message(F.text.in_(WITHDRAW_STATUS_TEXTS))
+async def withdraw_status_handler(message: Message):
+    pending = await get_pending_withdrawal(message.from_user.id)
+    if not pending:
+        await message.answer("📜 لا يوجد لديك طلب سحب مفتوح حالياً.", reply_markup=_withdraw_menu_for(message))
+        return
+
+    await message.answer(
+        "📜 <b>حالة السحب</b>\n\n"
+        f"• رقم الطلب: <b>#{_to_int(_safe_get(pending, 'id'))}</b>\n"
+        f"• المبلغ: <b>{_fmt_points(_safe_get(pending, 'amount'))}</b>\n"
+        f"• الحالة: <b>{_safe_text(_safe_get(pending, 'status', 'pending'))}</b>",
+        reply_markup=_withdraw_menu_for(message),
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text.in_(WITHDRAW_RULES_TEXTS))
+async def withdraw_rules_handler(message: Message):
+    min_points = await _get_min_withdraw_points()
+    await message.answer(
+        "📋 <b>شروط السحب</b>\n\n"
+        f"• الحد الأدنى: <b>{_fmt_points(min_points)}</b> نقطة\n"
+        "• يجب توثيق الحساب.\n"
+        "• لا يمكن وجود طلب سحب مفتوح.\n"
+        "• القرض النشط لا يمنع السحب إذا لا توجد متأخرات.\n"
+        "• إذا عندك قسط متأخر يتوقف السحب حتى السداد.",
+        reply_markup=_withdraw_menu_for(message),
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text.in_(BACK_TEXTS))
+async def back_to_main_handler(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("⬅️ تم الرجوع إلى القائمة الرئيسية.", reply_markup=_main_menu_for(message))
+
+
 @router.message(WithdrawStates.waiting_amount)
 async def withdraw_amount_handler(message: Message, state: FSMContext):
-    if not message.from_user:
-        return
-
     text = (message.text or "").strip()
 
-    if _is_back_text(text):
+    if _is_back_text(text) or _is_cancel_text(text):
         await state.clear()
-        await message.answer(
-            "⬅️ رجعت إلى القائمة الرئيسية.",
-            reply_markup=_main_menu_for(message),
-        )
+        await message.answer("✅ تم إلغاء عملية السحب.", reply_markup=_withdraw_menu_for(message))
         return
 
-    if _is_cancel_text(text):
-        await state.clear()
-        await message.answer(
-            "✅ تم إلغاء عملية السحب.",
-            reply_markup=_withdraw_menu_for(message),
-        )
-        return
-
-    try:
-        amount = int(text.replace(",", "").replace(" ", ""))
-    except Exception:
+    amount = _to_int(text, -1)
+    if amount <= 0:
         await message.answer("❌ أرسل مبلغ السحب بالأرقام فقط.")
         return
 
-    if amount <= 0:
-        await message.answer("❌ يجب أن يكون مبلغ السحب أكبر من صفر.")
-        return
-
-    user = await get_user(message.from_user.id)
-    if not user:
-        await state.clear()
-        await message.answer("❌ لم يتم العثور على حسابك. اكتب /start أولاً.")
-        return
-
-    min_withdraw_points = await _get_min_withdraw_points()
+    user_id = message.from_user.id
+    user = await get_user(user_id)
+    min_points = await _get_min_withdraw_points()
 
     balance = _to_int(_safe_get(user, "balance", 0))
-    locked_balance = _to_int(_safe_get(user, "locked_balance", 0))
-    available_balance = _available_balance(balance, locked_balance)
+    locked = _to_int(_safe_get(user, "locked_balance", 0))
+    available = _available_balance(balance, locked)
 
-    if amount < min_withdraw_points:
-        await message.answer(
-            f"❌ أقل مبلغ مسموح للسحب هو <b>{_fmt_points(min_withdraw_points)}</b> نقطة.",
-            parse_mode="HTML",
-        )
-        return
+    verified = await _is_verified_for_withdraw(user_id)
+    loan_blocked, loan_msg = await _loan_blocks_withdraw(user_id)
 
-    if amount > available_balance:
-        await message.answer(
-            "❌ رصيدك المتاح لا يكفي لهذا السحب.\n\n"
-            f"• <b>الرصيد المتاح:</b> {_fmt_points(available_balance)} نقطة\n"
-            f"• <b>المبلغ المطلوب:</b> {_fmt_points(amount)} نقطة",
-            parse_mode="HTML",
-        )
-        return
-
-    pending = await get_pending_withdrawal(message.from_user.id)
-    if pending:
+    if not verified:
         await state.clear()
-        await message.answer(
-            "⛔ لديك طلب سحب مفتوح بالفعل.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+        await message.answer("⛔ يجب توثيق حسابك أولاً قبل السحب.", reply_markup=_withdraw_menu_for(message))
         return
 
-    loan = await get_active_loan(message.from_user.id)
-    if loan:
+    if loan_blocked:
         await state.clear()
+        await message.answer(f"⛔ {loan_msg}", reply_markup=_withdraw_menu_for(message))
+        return
+
+    if await get_pending_withdrawal(user_id):
+        await state.clear()
+        await message.answer("⛔ لديك طلب سحب مفتوح بالفعل.", reply_markup=_withdraw_menu_for(message))
+        return
+
+    if amount < min_points:
+        await message.answer(f"❌ أقل مبلغ للسحب هو <b>{_fmt_points(min_points)}</b> نقطة.", parse_mode="HTML")
+        return
+
+    if amount > available:
         await message.answer(
-            "⛔ لديك قرض أو التزام نشط يمنع السحب حاليًا.",
-            reply_markup=_withdraw_menu_for(message),
+            f"❌ رصيدك المتاح لا يكفي.\n\nالمتاح: <b>{_fmt_points(available)}</b>\nالمطلوب: <b>{_fmt_points(amount)}</b>",
+            parse_mode="HTML",
         )
         return
 
     await state.update_data(amount=amount)
     await state.set_state(WithdrawStates.waiting_method)
-
     await message.answer(
-        _build_choose_method_text(amount),
+        "💳 اختر وسيلة السحب:\n\n1 أو زين كاش\n2 أو ماستر كارد",
         reply_markup=_withdraw_menu_for(message),
-        parse_mode="HTML",
     )
 
 
 @router.message(WithdrawStates.waiting_method)
 async def withdraw_method_handler(message: Message, state: FSMContext):
-    if not message.from_user:
-        return
-
     text = (message.text or "").strip()
 
-    if _is_back_text(text):
+    if _is_back_text(text) or _is_cancel_text(text):
         await state.clear()
-        await message.answer(
-            "⬅️ رجعت إلى القائمة الرئيسية.",
-            reply_markup=_main_menu_for(message),
-        )
-        return
-
-    if _is_cancel_text(text):
-        await state.clear()
-        await message.answer(
-            "✅ تم إلغاء عملية السحب.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+        await message.answer("✅ تم إلغاء عملية السحب.", reply_markup=_withdraw_menu_for(message))
         return
 
     if text in METHOD_ZAIN_TEXTS:
@@ -638,130 +422,80 @@ async def withdraw_method_handler(message: Message, state: FSMContext):
     elif text in METHOD_MASTER_TEXTS:
         method = "MasterCard"
     else:
-        await message.answer(
-            "❌ اختر وسيلة صحيحة:\n"
-            "• زين كاش\n"
-            "• ماستر كارد\n"
-            "أو أرسل 1 / 2"
-        )
+        await message.answer("❌ اختر وسيلة صحيحة: زين كاش أو ماستر كارد، أو أرسل 1 / 2")
         return
 
     await state.update_data(method=method)
     await state.set_state(WithdrawStates.waiting_details)
 
     await message.answer(
-        _build_enter_details_text(method),
-        reply_markup=_withdraw_menu_for(message),
+        "✍️ أرسل بيانات السحب الآن.\n\n"
+        "زين كاش: رقم الهاتف\n"
+        "ماستر كارد: اسم صاحب البطاقة + آخر 4 أرقام",
         parse_mode="HTML",
     )
 
 
 @router.message(WithdrawStates.waiting_details)
 async def withdraw_details_handler(message: Message, state: FSMContext):
-    if not message.from_user:
-        return
-
     text = (message.text or "").strip()
 
-    if _is_back_text(text):
+    if _is_back_text(text) or _is_cancel_text(text):
         await state.clear()
-        await message.answer(
-            "⬅️ رجعت إلى القائمة الرئيسية.",
-            reply_markup=_main_menu_for(message),
-        )
+        await message.answer("✅ تم إلغاء عملية السحب.", reply_markup=_withdraw_menu_for(message))
         return
 
-    if _is_cancel_text(text):
-        await state.clear()
-        await message.answer(
-            "✅ تم إلغاء عملية السحب.",
-            reply_markup=_withdraw_menu_for(message),
-        )
-        return
-
-    details = text
-    if not details:
+    if not text:
         await message.answer("❌ أرسل بيانات السحب بشكل صحيح.")
         return
 
+    user_id = message.from_user.id
     data = await state.get_data()
     amount = _to_int(data.get("amount"))
     method = str(data.get("method") or "").strip()
 
-    if amount <= 0 or not method:
+    if amount <= 0 or method not in VALID_METHODS:
         await state.clear()
-        await message.answer(
-            "❌ حدث خلل في بيانات الطلب. ابدأ من جديد.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+        await message.answer("❌ حدث خلل في بيانات الطلب. ابدأ من جديد.", reply_markup=_withdraw_menu_for(message))
         return
 
-    user = await get_user(message.from_user.id)
-    if not user:
+    verified = await _is_verified_for_withdraw(user_id)
+    loan_blocked, loan_msg = await _loan_blocks_withdraw(user_id)
+
+    if not verified:
         await state.clear()
-        await message.answer("❌ لم يتم العثور على حسابك. اكتب /start أولاً.")
+        await message.answer("⛔ يجب توثيق حسابك أولاً قبل السحب.", reply_markup=_withdraw_menu_for(message))
         return
 
-    pending = await get_pending_withdrawal(message.from_user.id)
-    if pending:
+    if loan_blocked:
         await state.clear()
-        await message.answer(
-            "⛔ لديك طلب سحب مفتوح بالفعل.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+        await message.answer(f"⛔ {loan_msg}", reply_markup=_withdraw_menu_for(message))
         return
 
-    loan = await get_active_loan(message.from_user.id)
-    if loan:
+    if await get_pending_withdrawal(user_id):
         await state.clear()
-        await message.answer(
-            "⛔ لديك قرض أو التزام نشط يمنع السحب حاليًا.",
-            reply_markup=_withdraw_menu_for(message),
-        )
+        await message.answer("⛔ لديك طلب سحب مفتوح بالفعل.", reply_markup=_withdraw_menu_for(message))
         return
 
-    balance = _to_int(_safe_get(user, "balance", 0))
-    locked_balance = _to_int(_safe_get(user, "locked_balance", 0))
-    available_balance = _available_balance(balance, locked_balance)
-    min_withdraw_points = await _get_min_withdraw_points()
-
-    if amount < min_withdraw_points or amount > available_balance:
-        await state.clear()
-        await message.answer(
-            "❌ لم يعد مبلغ السحب صالحًا حسب حالتك الحالية. ابدأ العملية من جديد.",
-            reply_markup=_withdraw_menu_for(message),
-        )
-        return
-
-    deduct_ok = await deduct_balance(
-        user_id=message.from_user.id,
+    ok, msg, order_id = await _create_withdraw_order_relaxed(
+        user_id=user_id,
         amount=amount,
-        note=f"حجز مبلغ طلب سحب عبر {method}",
-        tx_type="withdraw_hold",
-        ref_table="withdraw_orders",
-        ref_id=None,
-    )
-    if not deduct_ok:
-        await state.clear()
-        await message.answer(
-            "❌ تعذر حجز مبلغ السحب من رصيدك. حاول مرة أخرى.",
-            reply_markup=_withdraw_menu_for(message),
-        )
-        return
-
-    order_id = await create_withdraw_order(
-        user_id=message.from_user.id,
-        amount=amount,
-        points=amount,
         method=method,
-        wallet_info=details,
-        status="pending",
+        wallet_info=text,
     )
+
+    if not ok:
+        await state.clear()
+        await message.answer(f"❌ {msg}", reply_markup=_withdraw_menu_for(message))
+        return
 
     await state.clear()
 
     await message.answer(
-        _build_create_success_text(order_id, amount, method),
+        "✅ <b>تم إنشاء طلب السحب بنجاح</b>\n\n"
+        f"• رقم الطلب: <b>#{order_id}</b>\n"
+        f"• المبلغ: <b>{_fmt_points(amount)}</b> نقطة | {_fmt_usd(amount)}\n\n"
+        "تم إرسال الطلب إلى الإدارة للمراجعة.",
         reply_markup=_withdraw_menu_for(message),
         parse_mode="HTML",
     )
@@ -770,14 +504,88 @@ async def withdraw_details_handler(message: Message, state: FSMContext):
         await message.bot.send_message(
             ADMIN_ID,
             _build_admin_notify_text(
-                user_id=message.from_user.id,
+                user_id=user_id,
                 full_name=str(message.from_user.full_name or "مستخدم"),
                 username=message.from_user.username,
                 amount=amount,
                 method=method,
-                details=details,
+                details=text,
+                order_id=order_id,
             ),
             parse_mode="HTML",
+            reply_markup=_admin_withdraw_buttons(order_id),
         )
     except Exception:
         pass
+
+
+@router.callback_query(F.data.startswith("withdraw_admin:paid:"))
+async def withdraw_admin_paid_callback(callback: CallbackQuery):
+    if not callback.from_user or not _is_admin(callback.from_user.id):
+        await callback.answer("هذا الزر للمالك فقط", show_alert=True)
+        return
+
+    try:
+        order_id = int((callback.data or "").split(":")[-1])
+    except Exception:
+        await callback.answer("رقم الطلب غير صحيح", show_alert=True)
+        return
+
+    ok, msg = await mark_withdraw_paid(order_id, callback.from_user.id, "تمت الموافقة على السحب من المالك")
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+
+    order = await fetch_one("SELECT * FROM withdraw_orders WHERE id=?", order_id)
+
+    if order:
+        try:
+            await callback.bot.send_message(
+                _to_int(order["user_id"]),
+                f"✅ تمت الموافقة على طلب السحب #{order_id}.",
+            )
+        except Exception:
+            pass
+
+    try:
+        await callback.message.edit_text(f"✅ تم قبول طلب السحب #{order_id}", parse_mode="HTML")
+    except Exception:
+        pass
+
+    await callback.answer("تمت الموافقة")
+
+
+@router.callback_query(F.data.startswith("withdraw_admin:fail:"))
+async def withdraw_admin_fail_callback(callback: CallbackQuery):
+    if not callback.from_user or not _is_admin(callback.from_user.id):
+        await callback.answer("هذا الزر للمالك فقط", show_alert=True)
+        return
+
+    try:
+        order_id = int((callback.data or "").split(":")[-1])
+    except Exception:
+        await callback.answer("رقم الطلب غير صحيح", show_alert=True)
+        return
+
+    ok, msg = await mark_withdraw_failed(order_id, callback.from_user.id, "تم رفض السحب من المالك")
+    if not ok:
+        await callback.answer(msg, show_alert=True)
+        return
+
+    order = await fetch_one("SELECT * FROM withdraw_orders WHERE id=?", order_id)
+
+    if order:
+        try:
+            await callback.bot.send_message(
+                _to_int(order["user_id"]),
+                f"❌ تم رفض طلب السحب #{order_id} وتم إرجاع المبلغ لرصيدك.",
+            )
+        except Exception:
+            pass
+
+    try:
+        await callback.message.edit_text(f"❌ تم رفض طلب السحب #{order_id}", parse_mode="HTML")
+    except Exception:
+        pass
+
+    await callback.answer("تم الرفض")

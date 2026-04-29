@@ -23,9 +23,7 @@ def _is_admin(user_id: int) -> bool:
 
 def _safe_name(value: str | None) -> str:
     text = str(value or "").strip()
-    if not text:
-        return "عزيزي المستخدم"
-    return escape(text)
+    return escape(text) if text else "عزيزي المستخدم"
 
 
 def _build_intro(full_name: str) -> str:
@@ -73,7 +71,8 @@ def _build_confidence_text() -> str:
 def _build_support_text() -> str:
     return (
         "🛟 <b>الدعم والمتابعة</b>\n"
-        f"للتواصل أو الاستفسار أو متابعة أي حالة خاصة، يمكنك الرجوع إلى قسم الدعم أو مراسلة الإدارة عبر: <b>{escape(SUPPORT_USERNAME)}</b>"
+        "للتواصل أو الاستفسار أو متابعة أي حالة خاصة، يمكنك الرجوع إلى قسم الدعم "
+        f"أو مراسلة الإدارة عبر: <b>{escape(SUPPORT_USERNAME)}</b>"
     )
 
 
@@ -84,7 +83,10 @@ def _build_footer() -> str:
     )
 
 
-@router.message(lambda message: (message.text or "").strip() in {"ℹ️ حول البوت", "📘 حول البوت", "حول البوت", "عن البوت"})
+@router.message(
+    lambda message: (message.text or "").strip()
+    in {"ℹ️ حول البوت", "📘 حول البوت", "حول البوت", "عن البوت"}
+)
 async def about_handler(message: Message):
     if not message.from_user:
         return
@@ -92,14 +94,16 @@ async def about_handler(message: Message):
     full_name = _safe_name(message.from_user.full_name)
     is_admin = _is_admin(message.from_user.id)
 
-    text = "\n\n".join([
-        _build_intro(full_name),
-        _build_features(),
-        _build_investment_info(),
-        _build_confidence_text(),
-        _build_support_text(),
-        _build_footer(),
-    ])
+    text = "\n\n".join(
+        [
+            _build_intro(full_name),
+            _build_features(),
+            _build_investment_info(),
+            _build_confidence_text(),
+            _build_support_text(),
+            _build_footer(),
+        ]
+    )
 
     await message.answer(
         text,

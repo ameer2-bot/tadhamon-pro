@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from html import escape
+from typing import Any
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -14,686 +15,396 @@ from app.services.db import (
     create_kyc_request,
     get_kyc_request_by_id,
     get_latest_kyc_request,
-    get_user,
     get_user_kyc_status,
     is_user_verified,
     reject_kyc_request,
 )
 
 router = Router()
-
 ADMIN_ID = 6801424999
 
-KYC_MENU_TEXTS = {
-    "🪪 التوثيق",
-    "🪪 توثيق الحساب",
-    "التوثيق",
-    "✅ ابدأ التوثيق",
-    "/kyc",
-    "/verify",
-}
-KYC_STATUS_TEXTS = {
-    "📄 حالة التوثيق",
-    "حالة التوثيق",
-}
-KYC_INFO_TEXTS = {
-    "📘 تعليمات التوثيق",
-    "تعليمات التوثيق",
-}
+KYC_MENU_TEXTS = {"🪪 التوثيق", "🪪 توثيق الحساب", "✅ ابدأ التوثيق", "التوثيق"}
+KYC_STATUS_TEXTS = {"📄 حالة التوثيق", "حالة التوثيق"}
+KYC_INFO_TEXTS = {"📘 تعليمات التوثيق", "تعليمات التوثيق"}
 BACK_TEXTS = {"⬅️ رجوع", "⬅️ رجوع للقائمة الرئيسية", "رجوع"}
 CANCEL_TEXTS = {"إلغاء", "الغاء", "❌ إلغاء", "❌ إلغاء العملية", "/cancel"}
 
 DOC_TYPES = {
     "national_id": "البطاقة الوطنية",
-    "civil_id": "هوية الأحوال",
+    "civil_id": "هوية الأحوال المدنية",
     "passport": "جواز السفر",
     "driving_license": "رخصة القيادة",
 }
 
 
 class KycStates(StatesGroup):
-    waiting_full_name = State()
-    waiting_phone = State()
-    waiting_document_type = State()
-    waiting_document_number = State()
-    waiting_document_photo = State()
-    waiting_selfie_photo = State()
+    full_name = State()
+    phone = State()
+    doc_type = State()
+    doc_number = State()
+    doc_photo = State()
+    selfie = State()
+    review = State()
+    admin_reject_reason = State()
+    admin_resubmit_reason = State()
 
-    waiting_admin_reject_reason = State()
-    waiting_admin_resubmit_reason = State()
 
-
-def _to_int(value, default: int = 0) -> int:
+def _to_int(v: Any, default: int = 0) -> int:
     try:
-        return int(value or 0)
+        return int(v or 0)
     except Exception:
         return default
 
 
-def _safe(value: object, default: str = "غير محدد") -> str:
-    text = str(value or "").strip()
-    return escape(text) if text else default
+def _safe(v: Any, default: str = "غير محدد") -> str:
+    t = str(v or "").strip()
+    return escape(t) if t else default
 
 
-def _status_label(status: str | None) -> str:
-    mapping = {
-        "pending": "⏳ قيد المراجعة",
-        "approved": "✅ مقبول",
-        "rejected": "❌ مرفوض",
-        "needs_resubmission": "🔁 يحتاج إعادة رفع",
-        "none": "ℹ️ لا يوجد طلب",
-    }
-    return mapping.get(str(status or "").strip(), "غير معروف")
+def _is_admin(user_id: int) -> bool:
+    return int(user_id) == ADMIN_ID
 
 
-def _mask_document_number(value: str | None) -> str:
-    text = str(value or "").strip()
-    if len(text) <= 4:
-        return text or "غير محدد"
-    return f"{text[:2]}***{text[-2:]}"
+def _home_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ ابدأ التوثيق", callback_data="kyc:start")],
+        [
+            InlineKeyboardButton(text="📄 حالة التوثيق", callback_data="kyc:status"),
+            InlineKeyboardButton(text="📘 تعليمات التوثيق", callback_data="kyc:info"),
+        ],
+    ])
 
 
-def _pick_request_value(req, *keys: str, default: str = "") -> str:
-    if not req:
-        return default
-    for key in keys:
-        try:
-            if key in req.keys():
-                value = str(req[key] or "").strip()
-                if value:
-                    return value
-        except Exception:
-            continue
-    return default
+def _doc_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🪪 البطاقة الوطنية", callback_data="kyc:doc:national_id")],
+        [InlineKeyboardButton(text="📘 هوية الأحوال", callback_data="kyc:doc:civil_id")],
+        [InlineKeyboardButton(text="🛂 جواز السفر", callback_data="kyc:doc:passport")],
+        [InlineKeyboardButton(text="🚘 رخصة القيادة", callback_data="kyc:doc:driving_license")],
+        [InlineKeyboardButton(text="❌ إلغاء", callback_data="kyc:cancel")],
+    ])
 
 
-def _kyc_home_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="✅ ابدأ التوثيق", callback_data="kyc:start")],
-            [
-                InlineKeyboardButton(text="📄 حالة التوثيق", callback_data="kyc:status"),
-                InlineKeyboardButton(text="📘 التعليمات", callback_data="kyc:info"),
-            ],
-        ]
-    )
+def _review_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ إرسال للمالك", callback_data="kyc:submit")],
+        [InlineKeyboardButton(text="✏️ تعديل الملف", callback_data="kyc:edit")],
+        [InlineKeyboardButton(text="❌ إلغاء", callback_data="kyc:cancel")],
+    ])
 
 
-def _kyc_cancel_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="❌ إلغاء", callback_data="kyc:cancel")],
-        ]
-    )
+def _admin_kb(req_id: int, user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 مراسلة المستخدم", url=f"tg://user?id={user_id}")],
+        [
+            InlineKeyboardButton(text="✅ قبول التوثيق", callback_data=f"kycadmin:approve:{req_id}"),
+            InlineKeyboardButton(text="❌ رفض التوثيق", callback_data=f"kycadmin:reject:{req_id}"),
+        ],
+        [InlineKeyboardButton(text="🔁 طلب تعديل/إعادة رفع", callback_data=f"kycadmin:resubmit:{req_id}")],
+    ])
 
 
-def _document_types_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🪪 البطاقة الوطنية", callback_data="kyc:doctype:national_id")],
-            [InlineKeyboardButton(text="📘 هوية الأحوال", callback_data="kyc:doctype:civil_id")],
-            [InlineKeyboardButton(text="🛂 جواز السفر", callback_data="kyc:doctype:passport")],
-            [InlineKeyboardButton(text="🚘 رخصة القيادة", callback_data="kyc:doctype:driving_license")],
-            [InlineKeyboardButton(text="❌ إلغاء", callback_data="kyc:cancel")],
-        ]
-    )
-
-
-def _kyc_review_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="✅ تأكيد الإرسال", callback_data="kyc:submit")],
-            [InlineKeyboardButton(text="❌ إلغاء", callback_data="kyc:cancel")],
-        ]
-    )
-
-
-def _kyc_admin_kb(request_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ قبول", callback_data=f"kycadmin:approve:{request_id}"),
-                InlineKeyboardButton(text="❌ رفض", callback_data=f"kycadmin:reject:{request_id}"),
-            ],
-            [
-                InlineKeyboardButton(text="🔁 إعادة رفع", callback_data=f"kycadmin:resubmit:{request_id}"),
-            ],
-            [
-                InlineKeyboardButton(text="⬅️ رجوع", callback_data="admin:kyc"),
-            ],
-        ]
-    )
-
-
-async def _send_kyc_home(message: Message) -> None:
-    verified = await is_user_verified(message.from_user.id)
+async def _home(message: Message):
     status = await get_user_kyc_status(message.from_user.id)
-
-    if verified:
-        status_text = "✅ حسابك موثّق بالفعل."
-    elif status == "pending":
-        status_text = "⏳ عندك طلب توثيق قيد المراجعة."
-    elif status == "rejected":
-        status_text = "❌ آخر طلب تم رفضه. تقدر تعيد التقديم."
-    elif status == "needs_resubmission":
-        status_text = "🔁 آخر طلب يحتاج إعادة رفع بيانات أو صور أوضح."
-    elif status == "approved":
-        status_text = "✅ تم قبول التوثيق."
-    else:
-        status_text = "ℹ️ لا يوجد طلب توثيق حالي."
-
-    text = (
-        "🪪 <b>مركز توثيق الحساب</b>\n\n"
-        "وثّق حسابك لرفع الموثوقية، تسهيل المراجعة، وتفعيل بعض المزايا المتقدمة داخل البوت.\n\n"
-        f"{status_text}\n\n"
-        "اختر الإجراء المناسب من الأزرار أدناه."
+    verified = await is_user_verified(message.from_user.id)
+    label = "✅ حسابك موثق" if verified else f"الحالة الحالية: {status or 'none'}"
+    await message.answer(
+        f"🪪 <b>مركز توثيق الحساب</b>\n\n{label}\n\nاختر من الأزرار:",
+        reply_markup=_home_kb(),
+        parse_mode="HTML",
     )
-    await message.answer(text, reply_markup=_kyc_home_kb())
 
 
-async def _send_kyc_info(message: Message) -> None:
-    text = (
-        "📘 <b>تعليمات التوثيق</b>\n\n"
-        "1) أرسل اسمك الكامل الحقيقي كما يظهر في المستمسك.\n"
-        "2) أرسل رقم هاتف صحيح وفعال.\n"
-        "3) اختر نوع المستمسك الصحيح.\n"
-        "4) أرسل صورة واضحة للمستمسك، بدون قص أو تشويش.\n"
-        "5) أرسل صورة سيلفي واضحة للتحقق.\n\n"
-        "ملاحظات مهمة:\n"
-        "- أي بيانات غير واضحة قد تؤدي إلى رفض الطلب.\n"
-        "- إذا كان عندك طلب قيد المراجعة، ما تقدر ترسل طلب جديد.\n"
-        "- راح يصلك إشعار عند القبول أو الرفض أو طلب إعادة الرفع."
-    )
-    await message.answer(text, reply_markup=_kyc_home_kb())
-
-
-async def _show_kyc_status(target: Message | CallbackQuery) -> None:
-    user_id = target.from_user.id
-    verified = await is_user_verified(user_id)
-    req = await get_latest_kyc_request(user_id)
-
-    if verified:
-        text = (
-            "✅ <b>حالة التوثيق</b>\n\n"
-            "حسابك موثّق بالكامل."
-        )
-    elif not req:
-        text = (
-            "ℹ️ <b>حالة التوثيق</b>\n\n"
-            "لا يوجد لديك طلب توثيق حالي."
-        )
+async def _status(target: Message | CallbackQuery):
+    uid = target.from_user.id
+    req = await get_latest_kyc_request(uid)
+    if not req:
+        text = "📄 لا يوجد طلب توثيق حالياً."
     else:
-        admin_note = _pick_request_value(req, "admin_note")
-        document_type = _pick_request_value(req, "document_type", "doc_type", default="غير محدد")
-        document_number = _pick_request_value(req, "document_number", "doc_number", default="غير محدد")
-
         text = (
-            "📄 <b>آخر طلب توثيق</b>\n\n"
-            f"الحالة: {_status_label(req['status'])}\n"
-            f"الاسم الكامل: {_safe(_pick_request_value(req, 'full_name'))}\n"
-            f"رقم الهاتف: {_safe(_pick_request_value(req, 'phone'))}\n"
-            f"نوع المستمسك: {_safe(document_type)}\n"
-            f"رقم المستمسك: {_safe(_mask_document_number(document_number))}\n"
+            "📄 <b>حالة آخر طلب توثيق</b>\n\n"
+            f"الحالة: <b>{_safe(req.get('status'))}</b>\n"
+            f"الاسم: {_safe(req.get('full_name'))}\n"
+            f"الهاتف: {_safe(req.get('phone'))}\n"
+            f"نوع الوثيقة: {_safe(req.get('document_type') or req.get('doc_type'))}\n"
+            f"رقم الوثيقة: {_safe(req.get('document_number') or req.get('doc_number'))}\n"
+            f"ملاحظة الإدارة: {_safe(req.get('admin_note'), '-')}"
         )
-        if admin_note:
-            text += f"ملاحظة الإدارة: {_safe(admin_note)}\n"
-
     if isinstance(target, CallbackQuery):
-        await target.message.answer(text, reply_markup=_kyc_home_kb())
+        await target.message.answer(text, reply_markup=_home_kb(), parse_mode="HTML")
         await target.answer()
     else:
-        await target.answer(text, reply_markup=_kyc_home_kb())
+        await target.answer(text, reply_markup=_home_kb(), parse_mode="HTML")
 
 
-async def _send_admin_kyc_request(message: Message, request_id: int, data: dict) -> None:
-    user = await get_user(message.from_user.id)
-
-    username = "لا يوجد"
-    telegram_name = message.from_user.full_name
-
-    if user:
-        try:
-            if "username" in user.keys() and user["username"]:
-                username = f"@{user['username']}"
-            if "full_name" in user.keys() and user["full_name"]:
-                telegram_name = user["full_name"]
-        except Exception:
-            pass
-
-    admin_text = (
-        "🪪 <b>طلب توثيق جديد</b>\n\n"
-        f"رقم الطلب: <code>{request_id}</code>\n"
-        f"الاسم داخل تيليجرام: {_safe(telegram_name)}\n"
-        f"المعرف الرقمي: <code>{message.from_user.id}</code>\n"
-        f"اليوزر: {_safe(username)}\n\n"
-        f"الاسم الكامل: {_safe(data.get('full_name'))}\n"
-        f"الهاتف: {_safe(data.get('phone'))}\n"
-        f"نوع المستمسك: {_safe(data.get('document_type'))}\n"
-        f"رقم المستمسك: {_safe(data.get('document_number'))}"
+async def _info(message: Message):
+    await message.answer(
+        "📘 <b>تعليمات التوثيق</b>\n\n"
+        "1) اكتب اسمك الكامل.\n"
+        "2) اكتب رقم الهاتف.\n"
+        "3) اختر نوع الوثيقة: بطاقة وطنية / أحوال / جواز / رخصة.\n"
+        "4) اكتب رقم الوثيقة.\n"
+        "5) أرسل صورة الوثيقة.\n"
+        "6) أرسل صورة سيلفي واضحة.\n\n"
+        "بعدها يصل الطلب للمالك مع كل معلوماتك وأزرار قبول/رفض/طلب تعديل.",
+        reply_markup=_home_kb(),
+        parse_mode="HTML",
     )
 
-    try:
-        await message.bot.send_message(
-            ADMIN_ID,
-            admin_text,
-            reply_markup=_kyc_admin_kb(request_id),
-        )
 
-        if data.get("document_file_id"):
-            await message.bot.send_photo(
-                ADMIN_ID,
-                data["document_file_id"],
-                caption=f"📎 صورة المستمسك | طلب #{request_id}",
-            )
-
-        if data.get("selfie_file_id"):
-            await message.bot.send_photo(
-                ADMIN_ID,
-                data["selfie_file_id"],
-                caption=f"📸 صورة السيلفي | طلب #{request_id}",
-            )
-    except Exception:
-        pass
+async def _review(message: Message, state: FSMContext):
+    d = await state.get_data()
+    await state.set_state(KycStates.review)
+    await message.answer(
+        "📋 <b>مراجعة ملف التوثيق</b>\n\n"
+        f"الاسم: {_safe(d.get('full_name'))}\n"
+        f"الهاتف: {_safe(d.get('phone'))}\n"
+        f"نوع الوثيقة: {_safe(d.get('document_type'))}\n"
+        f"رقم الوثيقة: {_safe(d.get('document_number'))}\n\n"
+        "اضغط إرسال للمالك أو تعديل الملف.",
+        reply_markup=_review_kb(),
+        parse_mode="HTML",
+    )
 
 
-async def _send_review_summary(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
+async def _send_admin(bot, user, req_id: int, data: dict):
+    username = f"@{user.username}" if user.username else "لا يوجد"
     text = (
-        "📋 <b>مراجعة طلب التوثيق</b>\n\n"
-        f"الاسم الكامل: {_safe(data.get('full_name'))}\n"
-        f"رقم الهاتف: {_safe(data.get('phone'))}\n"
-        f"نوع المستمسك: {_safe(data.get('document_type'))}\n"
-        f"رقم المستمسك: {_safe(data.get('document_number'))}\n\n"
-        "إذا كانت البيانات صحيحة اضغط <b>تأكيد الإرسال</b>."
+        "🪪 <b>طلب توثيق جديد</b>\n\n"
+        f"رقم الطلب: <code>{req_id}</code>\n"
+        f"اسم تيليجرام: <b>{_safe(user.full_name)}</b>\n"
+        f"ID: <code>{user.id}</code>\n"
+        f"Username: <b>{_safe(username)}</b>\n\n"
+        f"الاسم الكامل: <b>{_safe(data.get('full_name'))}</b>\n"
+        f"الهاتف: <b>{_safe(data.get('phone'))}</b>\n"
+        f"نوع الوثيقة: <b>{_safe(data.get('document_type'))}</b>\n"
+        f"رقم الوثيقة: <b>{_safe(data.get('document_number'))}</b>\n\n"
+        "اختر قبول أو رفض أو طلب تعديل."
     )
-    await message.answer(text, reply_markup=_kyc_review_kb())
-
-
-async def _finish_admin_action(
-    *,
-    message: Message,
-    state: FSMContext,
-    request_id: int,
-    action: str,
-    reason: str,
-) -> None:
-    req = await get_kyc_request_by_id(request_id)
-    if not req:
-        await message.answer("❌ طلب التوثيق غير موجود.")
-        await state.clear()
-        return
-
-    if action == "reject":
-        ok, msg = await reject_kyc_request(
-            request_id=request_id,
-            admin_id=message.from_user.id,
-            admin_note=reason,
-            status="rejected",
-        )
-        user_notice = (
-            f"❌ تم رفض طلب التوثيق.\n"
-            f"السبب: {_safe(reason)}\n\n"
-            "يرجى إعادة التقديم ببيانات أو صور أوضح."
-        )
-    else:
-        ok, msg = await reject_kyc_request(
-            request_id=request_id,
-            admin_id=message.from_user.id,
-            admin_note=f"إعادة رفع مطلوبة: {reason}",
-            status="needs_resubmission",
-        )
-        user_notice = (
-            f"🔁 طلب التوثيق يحتاج إعادة رفع.\n"
-            f"السبب: {_safe(reason)}\n\n"
-            "يرجى إعادة التقديم ببيانات أو صور أوضح."
-        )
-
-    if not ok:
-        await message.answer(f"❌ {msg}")
-        await state.clear()
-        return
-
-    try:
-        await message.bot.send_message(
-            _to_int(req["user_id"]),
-            user_notice,
-        )
-    except Exception:
-        pass
-
-    await message.answer(f"✅ {msg}")
-    await state.clear()
+    await bot.send_message(ADMIN_ID, text, reply_markup=_admin_kb(req_id, user.id), parse_mode="HTML")
+    if data.get("document_file_id"):
+        await bot.send_photo(ADMIN_ID, data["document_file_id"], caption=f"📎 صورة الوثيقة | طلب #{req_id}")
+    if data.get("selfie_file_id"):
+        await bot.send_photo(ADMIN_ID, data["selfie_file_id"], caption=f"🤳 صورة السيلفي | طلب #{req_id}")
 
 
 @router.message(Command("kyc"))
 @router.message(Command("verify"))
-async def kyc_command(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await _send_kyc_home(message)
-
-
-@router.message(Command("cancel"))
-async def kyc_cancel_command(message: Message, state: FSMContext) -> None:
-    current = await state.get_state()
-    if current:
-        await state.clear()
-        await message.answer("تم إلغاء العملية.", reply_markup=main_menu(message.from_user.id))
-
-
 @router.message(F.text.in_(KYC_MENU_TEXTS))
-async def kyc_menu_entry(message: Message, state: FSMContext) -> None:
+async def kyc_entry(message: Message, state: FSMContext):
     await state.clear()
-    await _send_kyc_home(message)
+    await _home(message)
 
 
 @router.message(F.text.in_(KYC_STATUS_TEXTS))
-async def kyc_status_text_entry(message: Message, state: FSMContext) -> None:
+async def kyc_status_text(message: Message, state: FSMContext):
     await state.clear()
-    await _show_kyc_status(message)
+    await _status(message)
 
 
 @router.message(F.text.in_(KYC_INFO_TEXTS))
-async def kyc_info_text_entry(message: Message, state: FSMContext) -> None:
+async def kyc_info_text(message: Message, state: FSMContext):
     await state.clear()
-    await _send_kyc_info(message)
+    await _info(message)
 
 
 @router.callback_query(F.data == "kyc:info")
-async def kyc_info_callback(callback: CallbackQuery) -> None:
-    await _send_kyc_info(callback.message)
+async def kyc_info_cb(callback: CallbackQuery):
+    await _info(callback.message)
     await callback.answer()
 
 
 @router.callback_query(F.data == "kyc:status")
-async def kyc_status_callback(callback: CallbackQuery) -> None:
-    await _show_kyc_status(callback)
+async def kyc_status_cb(callback: CallbackQuery):
+    await _status(callback)
 
 
 @router.callback_query(F.data == "kyc:cancel")
-async def kyc_cancel_callback(callback: CallbackQuery, state: FSMContext) -> None:
+async def kyc_cancel(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.answer("تم إلغاء عملية التوثيق.", reply_markup=main_menu(callback.from_user.id))
+    await callback.message.answer("تم إلغاء التوثيق.", reply_markup=main_menu(callback.from_user.id))
     await callback.answer()
 
 
-@router.message(F.text.in_(CANCEL_TEXTS))
-async def cancel_kyc_by_text(message: Message, state: FSMContext) -> None:
-    current = await state.get_state()
-    if current:
-        await state.clear()
-        await message.answer("تم إلغاء عملية التوثيق.", reply_markup=main_menu(message.from_user.id))
+@router.callback_query(F.data == "kyc:edit")
+async def kyc_edit(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(KycStates.full_name)
+    await callback.message.answer("✏️ اكتب الاسم الكامل من جديد:")
+    await callback.answer()
 
 
 @router.callback_query(F.data == "kyc:start")
-async def kyc_start_callback(callback: CallbackQuery, state: FSMContext) -> None:
-    user_id = callback.from_user.id
-
-    if await is_user_verified(user_id):
-        await callback.message.answer("✅ حسابك موثّق بالفعل.", reply_markup=_kyc_home_kb())
+async def kyc_start(callback: CallbackQuery, state: FSMContext):
+    if await is_user_verified(callback.from_user.id):
+        await callback.message.answer("✅ حسابك موثق بالفعل.")
         await callback.answer()
         return
-
-    status = await get_user_kyc_status(user_id)
-    if status == "pending":
-        await callback.message.answer("⏳ لديك طلب توثيق قيد المراجعة بالفعل.", reply_markup=_kyc_home_kb())
-        await callback.answer()
-        return
-
     await state.clear()
-    await state.set_state(KycStates.waiting_full_name)
-    await callback.message.answer(
-        "أرسل <b>الاسم الكامل</b> كما يظهر في المستمسك الرسمي.",
-        reply_markup=_kyc_cancel_kb(),
-    )
+    await state.set_state(KycStates.full_name)
+    await callback.message.answer("🪪 اكتب اسمك الكامل كما في الوثيقة:")
     await callback.answer()
 
 
-@router.message(KycStates.waiting_full_name, F.text)
-async def kyc_full_name_step(message: Message, state: FSMContext) -> None:
-    full_name = str(message.text or "").strip()
-    if len(full_name) < 4:
-        await message.answer("الاسم قصير جدًا. أرسل الاسم الكامل الحقيقي.")
-        return
-
-    await state.update_data(full_name=full_name)
-    await state.set_state(KycStates.waiting_phone)
-    await message.answer("أرسل <b>رقم الهاتف</b> المرتبط بك.")
+@router.message(KycStates.full_name, F.text)
+async def step_name(message: Message, state: FSMContext):
+    await state.update_data(full_name=message.text.strip())
+    await state.set_state(KycStates.phone)
+    await message.answer("📱 اكتب رقم الهاتف:")
 
 
-@router.message(KycStates.waiting_phone, F.text)
-async def kyc_phone_step(message: Message, state: FSMContext) -> None:
-    phone = str(message.text or "").strip()
-    if len(phone) < 7:
-        await message.answer("رقم الهاتف غير صالح. أرسله بشكل صحيح.")
-        return
-
-    await state.update_data(phone=phone)
-    await state.set_state(KycStates.waiting_document_type)
-    await message.answer(
-        "اختر <b>نوع المستمسك</b> من القائمة التالية:",
-        reply_markup=_document_types_kb(),
-    )
+@router.message(KycStates.phone, F.text)
+async def step_phone(message: Message, state: FSMContext):
+    await state.update_data(phone=message.text.strip())
+    await state.set_state(KycStates.doc_type)
+    await message.answer("📄 اختر نوع الوثيقة:", reply_markup=_doc_kb())
 
 
-@router.callback_query(KycStates.waiting_document_type, F.data.startswith("kyc:doctype:"))
-async def kyc_document_type_step(callback: CallbackQuery, state: FSMContext) -> None:
+@router.callback_query(KycStates.doc_type, F.data.startswith("kyc:doc:"))
+async def step_doc_type(callback: CallbackQuery, state: FSMContext):
     key = callback.data.split(":")[-1]
-    document_type = DOC_TYPES.get(key)
-    if not document_type:
-        await callback.answer("نوع مستمسك غير صالح.", show_alert=True)
-        return
-
-    await state.update_data(document_type=document_type, document_type_key=key)
-    await state.set_state(KycStates.waiting_document_number)
-    await callback.message.answer("أرسل <b>رقم المستمسك</b>.")
+    await state.update_data(document_type=DOC_TYPES.get(key, key), document_type_key=key)
+    await state.set_state(KycStates.doc_number)
+    await callback.message.answer("🔢 اكتب رقم الوثيقة:")
     await callback.answer()
 
 
-@router.message(KycStates.waiting_document_number, F.text)
-async def kyc_document_number_step(message: Message, state: FSMContext) -> None:
-    document_number = str(message.text or "").strip()
-    if len(document_number) < 3:
-        await message.answer("رقم المستمسك غير صالح.")
-        return
-
-    await state.update_data(document_number=document_number)
-    await state.set_state(KycStates.waiting_document_photo)
-    await message.answer(
-        "الآن أرسل <b>صورة المستمسك</b> بوضوح.\n"
-        "يجب أن تكون جميع البيانات ظاهرة والصورة غير مقصوصة."
-    )
+@router.message(KycStates.doc_number, F.text)
+async def step_doc_number(message: Message, state: FSMContext):
+    await state.update_data(document_number=message.text.strip())
+    await state.set_state(KycStates.doc_photo)
+    await message.answer("📸 أرسل صورة الوثيقة واضحة:")
 
 
-@router.message(KycStates.waiting_document_photo, F.photo)
-async def kyc_document_photo_step(message: Message, state: FSMContext) -> None:
-    file_id = message.photo[-1].file_id
-    await state.update_data(document_file_id=file_id)
-    await state.set_state(KycStates.waiting_selfie_photo)
-    await message.answer(
-        "ممتاز.\n"
-        "الآن أرسل <b>صورة سيلفي</b> واضحة وأنت حامل المستمسك أو صورة تحقق واضحة."
-    )
+@router.message(KycStates.doc_photo, F.photo)
+async def step_doc_photo(message: Message, state: FSMContext):
+    await state.update_data(document_file_id=message.photo[-1].file_id)
+    await state.set_state(KycStates.selfie)
+    await message.answer("🤳 أرسل صورة سيلفي واضحة:")
 
 
-@router.message(KycStates.waiting_document_photo)
-async def kyc_document_photo_invalid(message: Message) -> None:
-    await message.answer("أرسل صورة المستمسك كـ <b>صورة</b> فقط.")
+@router.message(KycStates.doc_photo)
+async def step_doc_photo_invalid(message: Message):
+    await message.answer("❌ أرسل صورة فقط.")
 
 
-@router.message(KycStates.waiting_selfie_photo, F.photo)
-async def kyc_selfie_photo_step(message: Message, state: FSMContext) -> None:
-    selfie_file_id = message.photo[-1].file_id
-    await state.update_data(selfie_file_id=selfie_file_id)
-    await _send_review_summary(message, state)
+@router.message(KycStates.selfie, F.photo)
+async def step_selfie(message: Message, state: FSMContext):
+    await state.update_data(selfie_file_id=message.photo[-1].file_id)
+    await _review(message, state)
 
 
-@router.message(KycStates.waiting_selfie_photo)
-async def kyc_selfie_photo_invalid(message: Message) -> None:
-    await message.answer("أرسل صورة السيلفي كـ <b>صورة</b> فقط.")
+@router.message(KycStates.selfie)
+async def step_selfie_invalid(message: Message):
+    await message.answer("❌ أرسل صورة فقط.")
 
 
 @router.callback_query(F.data == "kyc:submit")
-async def kyc_submit_callback(callback: CallbackQuery, state: FSMContext) -> None:
+async def submit(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-
-    ok, msg, request_id = await create_kyc_request(
+    ok, msg, req_id = await create_kyc_request(
         user_id=callback.from_user.id,
-        full_name=str(data.get("full_name", "")).strip(),
-        phone=str(data.get("phone", "")).strip(),
-        document_type=str(data.get("document_type", "")).strip(),
-        document_number=str(data.get("document_number", "")).strip(),
-        document_file_id=str(data.get("document_file_id", "")).strip(),
-        selfie_file_id=str(data.get("selfie_file_id", "")).strip(),
+        full_name=data.get("full_name", ""),
+        phone=data.get("phone", ""),
+        document_type=data.get("document_type", ""),
+        document_number=data.get("document_number", ""),
+        document_file_id=data.get("document_file_id", ""),
+        selfie_file_id=data.get("selfie_file_id", ""),
     )
-
     if not ok:
         await callback.message.answer(msg, reply_markup=main_menu(callback.from_user.id))
         await state.clear()
         await callback.answer()
         return
 
-    await _send_admin_kyc_request(callback.message, _to_int(request_id), data)
-
-    await callback.message.answer(
-        "✅ تم إرسال طلب التوثيق بنجاح.\n"
-        "سيتم مراجعته من الإدارة، وسيصلك إشعار عند قبول الطلب أو رفضه.",
-        reply_markup=main_menu(callback.from_user.id),
-    )
+    await _send_admin(callback.bot, callback.from_user, _to_int(req_id), data)
     await state.clear()
-    await callback.answer("تم إرسال الطلب")
+    await callback.message.answer("✅ تم إرسال طلب التوثيق للمالك.", reply_markup=main_menu(callback.from_user.id))
+    await callback.answer("تم الإرسال")
 
 
 @router.callback_query(F.data.startswith("kycadmin:approve:"))
-async def kyc_admin_approve(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("غير مصرح لك.", show_alert=True)
+async def admin_approve(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("غير مصرح", show_alert=True)
         return
-
-    await state.clear()
-
-    try:
-        request_id = int(callback.data.split(":")[2])
-    except Exception:
-        await callback.answer("طلب غير صالح.", show_alert=True)
-        return
-
-    ok, msg = await approve_kyc_request(request_id, callback.from_user.id, "تم قبول التوثيق")
+    req_id = int(callback.data.split(":")[-1])
+    ok, msg = await approve_kyc_request(req_id, callback.from_user.id, "تم قبول التوثيق")
     if not ok:
-        await callback.answer(msg, show_alert=True)
+        await callback.answer(str(msg), show_alert=True)
         return
-
-    req = await get_kyc_request_by_id(request_id)
+    req = await get_kyc_request_by_id(req_id)
     if req:
         try:
-            await callback.bot.send_message(
-                _to_int(req["user_id"]),
-                "✅ تم قبول طلب التوثيق الخاص بك بنجاح.\nحسابك الآن موثّق.",
-            )
+            await callback.bot.send_message(_to_int(req.get("user_id")), "✅ تم قبول توثيق حسابك بنجاح.")
         except Exception:
             pass
-
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
-    await callback.message.answer(f"✅ {msg}")
-    await callback.answer("تم القبول")
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer("✅ تم قبول التوثيق.")
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("kycadmin:reject:"))
-async def kyc_admin_reject_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("غير مصرح لك.", show_alert=True)
+async def admin_reject_start(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("غير مصرح", show_alert=True)
         return
-
-    try:
-        request_id = int(callback.data.split(":")[2])
-    except Exception:
-        await callback.answer("طلب غير صالح.", show_alert=True)
-        return
-
-    await state.clear()
-    await state.set_state(KycStates.waiting_admin_reject_reason)
-    await state.update_data(admin_request_id=request_id)
-
-    await callback.message.answer(
-        "أرسل <b>سبب الرفض</b> الذي سيصل للمستخدم.\n"
-        "مثال: الصورة غير واضحة أو البيانات غير مطابقة."
-    )
+    req_id = int(callback.data.split(":")[-1])
+    await state.set_state(KycStates.admin_reject_reason)
+    await state.update_data(admin_req_id=req_id)
+    await callback.message.answer("❌ اكتب سبب الرفض ليصل للمستخدم:")
     await callback.answer()
 
 
-@router.message(KycStates.waiting_admin_reject_reason, F.text)
-async def kyc_admin_reject_finish(message: Message, state: FSMContext) -> None:
-    if message.from_user.id != ADMIN_ID:
+@router.message(KycStates.admin_reject_reason, F.text)
+async def admin_reject_finish(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
         return
-
-    data = await state.get_data()
-    request_id = _to_int(data.get("admin_request_id"))
-    reason = str(message.text or "").strip()
-
-    if len(reason) < 3:
-        await message.answer("سبب الرفض قصير جدًا.")
-        return
-
-    await _finish_admin_action(
-        message=message,
-        state=state,
-        request_id=request_id,
-        action="reject",
-        reason=reason,
-    )
+    d = await state.get_data()
+    req_id = _to_int(d.get("admin_req_id"))
+    reason = message.text.strip()
+    ok, msg = await reject_kyc_request(req_id, message.from_user.id, reason, False)
+    req = await get_kyc_request_by_id(req_id)
+    if ok and req:
+        try:
+            await message.bot.send_message(_to_int(req.get("user_id")), f"❌ تم رفض التوثيق.\nالسبب: {reason}")
+        except Exception:
+            pass
+    await state.clear()
+    await message.answer("✅ تم رفض الطلب وإبلاغ المستخدم." if ok else f"❌ {msg}")
 
 
 @router.callback_query(F.data.startswith("kycadmin:resubmit:"))
-async def kyc_admin_resubmit_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("غير مصرح لك.", show_alert=True)
+async def admin_resubmit_start(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("غير مصرح", show_alert=True)
         return
-
-    try:
-        request_id = int(callback.data.split(":")[2])
-    except Exception:
-        await callback.answer("طلب غير صالح.", show_alert=True)
-        return
-
-    await state.clear()
-    await state.set_state(KycStates.waiting_admin_resubmit_reason)
-    await state.update_data(admin_request_id=request_id)
-
-    await callback.message.answer(
-        "أرسل <b>سبب طلب إعادة الرفع</b>.\n"
-        "مثال: نحتاج صورة أوضح للمستمسك أو سيلفي أوضح."
-    )
+    req_id = int(callback.data.split(":")[-1])
+    await state.set_state(KycStates.admin_resubmit_reason)
+    await state.update_data(admin_req_id=req_id)
+    await callback.message.answer("🔁 اكتب سبب طلب التعديل/إعادة الرفع:")
     await callback.answer()
 
 
-@router.message(KycStates.waiting_admin_resubmit_reason, F.text)
-async def kyc_admin_resubmit_finish(message: Message, state: FSMContext) -> None:
-    if message.from_user.id != ADMIN_ID:
+@router.message(KycStates.admin_resubmit_reason, F.text)
+async def admin_resubmit_finish(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
         return
-
-    data = await state.get_data()
-    request_id = _to_int(data.get("admin_request_id"))
-    reason = str(message.text or "").strip()
-
-    if len(reason) < 3:
-        await message.answer("السبب قصير جدًا.")
-        return
-
-    await _finish_admin_action(
-        message=message,
-        state=state,
-        request_id=request_id,
-        action="resubmit",
-        reason=reason,
-    )
+    d = await state.get_data()
+    req_id = _to_int(d.get("admin_req_id"))
+    reason = message.text.strip()
+    ok, msg = await reject_kyc_request(req_id, message.from_user.id, reason, True)
+    req = await get_kyc_request_by_id(req_id)
+    if ok and req:
+        try:
+            await message.bot.send_message(_to_int(req.get("user_id")), f"🔁 مطلوب تعديل ملف التوثيق.\nالسبب: {reason}\n\nادخل قسم التوثيق وأعد الإرسال.")
+        except Exception:
+            pass
+    await state.clear()
+    await message.answer("✅ تم طلب التعديل من المستخدم." if ok else f"❌ {msg}")
 
 
 @router.message(F.text.in_(BACK_TEXTS))
-async def kyc_back_to_main(message: Message, state: FSMContext) -> None:
-    current = await state.get_state()
-    if current:
-        await state.clear()
-        await message.answer("رجعناك للقائمة الرئيسية.", reply_markup=main_menu(message.from_user.id))
+async def back(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("رجعناك للقائمة الرئيسية.", reply_markup=main_menu(message.from_user.id))

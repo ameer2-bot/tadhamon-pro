@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from aiogram import F, Router
 from aiogram.types import Message
@@ -65,6 +65,72 @@ async def _gift_points() -> int:
         return DEFAULT_DAILY_GIFT_POINTS
 
 
+def _parse_datetime(value):
+    if not value:
+        return None
+
+    if isinstance(value, datetime):
+        return value
+
+    try:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text)
+    except Exception:
+        return None
+
+
+def _format_seconds(total_seconds: int) -> str:
+    total_seconds = max(int(total_seconds or 0), 0)
+
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
+    seconds = total_seconds % 60
+
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _format_remaining_from_datetime(next_claim_at) -> str:
+    dt = _parse_datetime(next_claim_at)
+
+    if not dt:
+        return "غير محدد"
+
+    try:
+        if dt.tzinfo:
+            now = datetime.now(dt.tzinfo)
+        else:
+            now = datetime.now()
+
+        delta = dt - now
+        return _format_seconds(int(delta.total_seconds()))
+    except Exception:
+        return "غير محدد"
+
+
+def _remaining_from_gift_row(gift_row, hours: int = 24) -> str:
+    if not gift_row:
+        return "جاهزة الآن ✅"
+
+    last_claim = None
+
+    try:
+        last_claim = gift_row["last_claim_at"]
+    except Exception:
+        try:
+            last_claim = gift_row.get("last_claim_at")
+        except Exception:
+            last_claim = None
+
+    dt = _parse_datetime(last_claim)
+    if not dt:
+        return "جاهزة الآن ✅"
+
+    next_time = dt + timedelta(hours=hours)
+    return _format_remaining_from_datetime(next_time)
+
+
 def _clean_wait_text(text: str) -> str:
     value = str(text or "").strip()
     if not value:
@@ -118,23 +184,6 @@ def _format_wait_time(wait_text: str) -> str:
 
     hours, minutes, seconds = parts
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-
-
-def _format_remaining_from_datetime(next_claim_at) -> str:
-    if not next_claim_at:
-        return "غير محدد"
-
-    try:
-        now = datetime.now(next_claim_at.tzinfo) if next_claim_at.tzinfo else datetime.now()
-        delta = next_claim_at - now
-        total_seconds = max(int(delta.total_seconds()), 0)
-
-        hours = total_seconds // 3600
-        minutes = (total_seconds % 3600) // 60
-        seconds = total_seconds % 60
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-    except Exception:
-        return "غير محدد"
 
 
 def _build_success_text(gift_points: int, streak_days: int) -> str:
@@ -228,11 +277,14 @@ async def daily_gift_handler(message: Message):
         if ok:
             text = _build_success_text(gift_points, streak_days)
         else:
-            text = _build_wait_text(_clean_wait_text(str(result_message)), gift_points, streak_days)
+            wait_text = _format_wait_time(str(result_message))
+            text = _build_wait_text(wait_text, gift_points, streak_days)
     else:
         gift_row = await get_daily_gift(message.from_user.id)
         streak_days = _to_int(gift_row["streak_days"]) if gift_row else 0
         remaining_time = _format_remaining_from_datetime(next_claim)
+        if remaining_time == "غير محدد":
+            remaining_time = _remaining_from_gift_row(gift_row, 24)
         text = _build_wait_text(remaining_time, gift_points, streak_days)
 
     await message.answer(
@@ -247,14 +299,19 @@ async def next_gift_time_handler(message: Message):
     if not message.from_user:
         return
 
-    is_admin = _is_admin(message.from_user.id) if message.from_user else False
+    is_admin = _is_admin(message.from_user.id)
     gift_points = await _gift_points()
 
     can_claim, next_claim = await can_claim_daily_gift(message.from_user.id, 24)
     gift_row = await get_daily_gift(message.from_user.id)
     streak_days = _to_int(gift_row["streak_days"]) if gift_row else 0
 
-    remaining_time = "جاهزة الآن ✅" if can_claim else _format_remaining_from_datetime(next_claim)
+    if can_claim:
+        remaining_time = "جاهزة الآن ✅"
+    else:
+        remaining_time = _format_remaining_from_datetime(next_claim)
+        if remaining_time == "غير محدد":
+            remaining_time = _remaining_from_gift_row(gift_row, 24)
 
     await message.answer(
         _build_next_gift_time_text(gift_points, remaining_time, streak_days),
@@ -280,7 +337,7 @@ async def gift_log_handler(message: Message):
     if not message.from_user:
         return
 
-    is_admin = _is_admin(message.from_user.id) if message.from_user else False
+    is_admin = _is_admin(message.from_user.id)
     gift_points = await _gift_points()
     gift_row = await get_daily_gift(message.from_user.id)
     streak_days = _to_int(gift_row["streak_days"]) if gift_row else 0
